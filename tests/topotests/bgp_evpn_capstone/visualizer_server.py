@@ -47,6 +47,12 @@ TEST_LOG = "/tmp/visualizer_test.log"
 TEST_HOLD_MARGIN_SECONDS = 30
 MOVE_HOLD_MARGIN_SECONDS = 5
 
+CGROUP_DIR = "/sys/fs/cgroup"
+HIGH_USAGE_PERCENT = 90
+# Last CPU reading, used to work out usage since the previous request.
+last_cpu_sample = None
+last_cpu_percent = 0.0
+
 
 @socketio.on('connect')
 def replay_history():
@@ -162,6 +168,73 @@ def next_move():
     move = pending_move
     pending_move = None
     return {"move": move}, 200
+
+def read_cgroup(name):
+    """Return the text of one cgroup file for this container."""
+    with open(os.path.join(CGROUP_DIR, name)) as cgroup_file:
+        return cgroup_file.read().strip()
+
+
+def cgroup_stat(name, key):
+    """Return one integer field from a cgroup stat file."""
+    for line in read_cgroup(name).splitlines():
+        field, value = line.split()
+        if field == key:
+            return int(value)
+    return 0
+
+
+def container_cpu_percent():
+    """Return CPU use since the last reading, where 100 means every CPU is busy."""
+    global last_cpu_sample, last_cpu_percent
+
+    now = time.monotonic()
+    usage = cgroup_stat("cpu.stat", "usage_usec")
+    if last_cpu_sample:
+        elapsed = now - last_cpu_sample[0]
+        # Several open pages share this reading, so skip very short gaps.
+        if elapsed < 1:
+            return last_cpu_percent
+        used = (usage - last_cpu_sample[1]) / 1000000
+        last_cpu_percent = 100 * used / (elapsed * os.cpu_count())
+    last_cpu_sample = (now, usage)
+    return last_cpu_percent
+
+
+def container_memory():
+    """Return (used, limit) in bytes, using the same used figure as docker stats."""
+    used = int(read_cgroup("memory.current")) - cgroup_stat("memory.stat", "inactive_file")
+    limit = read_cgroup("memory.max")
+    if limit == "max":
+        with open("/proc/meminfo") as meminfo:
+            limit = int(meminfo.readline().split()[1]) * 1024
+    return used, int(limit)
+
+
+def count_frr_daemons():
+    """Return how many FRR daemons are running across all routers in the test."""
+    output = subprocess.run(
+        ["pgrep", "-c", "-f", "/usr/lib/frr/"], stdout=subprocess.PIPE, text=True
+    ).stdout
+    return int(output)
+
+
+@app.route('/container-health')
+def container_health():
+    """Report this container's resource use for the route chart page."""
+    cpu = container_cpu_percent()
+    memory_used, memory_limit = container_memory()
+    memory = 100 * memory_used / memory_limit
+    return {
+        "healthy": cpu < HIGH_USAGE_PERCENT and memory < HIGH_USAGE_PERCENT,
+        "cpu_percent": round(cpu, 1),
+        "cpu_count": os.cpu_count(),
+        "memory_percent": round(memory, 1),
+        "memory_used": memory_used,
+        "memory_limit": memory_limit,
+        "processes": int(read_cgroup("pids.current")),
+        "frr_daemons": count_frr_daemons(),
+    }, 200
 
 # HTTP POST /event is called by the Topotest file to push (send) new events
 @app.route('/event', methods=['POST'])

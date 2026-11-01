@@ -157,7 +157,42 @@
             border: 0;
         }
 
-        /* Without room beside the chart, stack the window above it. */
+        .health-window {
+            position: fixed;
+            top: 268px;
+            left: 16px;
+            z-index: 10;
+            width: 380px;
+            background: var(--panel);
+            border: 1px solid var(--panel-border);
+            border-radius: 12px;
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+            overflow: hidden;
+        }
+
+        .health-window header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 6px 12px;
+            font-size: 0.86rem;
+            font-weight: 600;
+            border-bottom: 1px solid var(--panel-border);
+        }
+
+        .health-window .meta { font-weight: 400; }
+        .dot.alert { background: #ef476f; box-shadow: 0 0 10px rgba(239, 71, 111, 0.75); }
+
+        .health-stats {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 8px;
+            padding: 10px 12px;
+            color: var(--muted);
+            font-size: 0.82rem;
+        }
+
+        /* Without room beside the chart, stack the windows above it. */
         @media (max-width: 1900px) {
             body {
                 flex-direction: column;
@@ -170,6 +205,16 @@
                 height: 290px;
                 flex-shrink: 0;
             }
+
+            .health-window {
+                position: static;
+                width: min(1100px, 100%);
+                flex-shrink: 0;
+            }
+
+            .health-stats {
+                grid-template-columns: repeat(4, minmax(120px, 1fr));
+            }
         }
 
         @media (max-width: 780px) {
@@ -181,6 +226,10 @@
             .stats {
                 grid-template-columns: 1fr;
             }
+
+            .health-stats {
+                grid-template-columns: repeat(2, 1fr);
+            }
         }
     </style>
 </head>
@@ -188,6 +237,19 @@
     <div class="topology-window">
         <h2>Topology</h2>
         <iframe src="/?embed" title="Live EVPN topology"></iframe>
+    </div>
+
+    <div class="health-window">
+        <header>
+            <span>Container Health</span>
+            <span class="meta"><span class="dot" id="healthDot"></span><span id="healthStatus">Checking...</span></span>
+        </header>
+        <div class="health-stats">
+            <div class="stat">CPU<strong id="healthCpu">-</strong></div>
+            <div class="stat">Memory<strong id="healthMemory">-</strong></div>
+            <div class="stat">Processes<strong id="healthProcesses">-</strong></div>
+            <div class="stat">FRR daemons<strong id="healthDaemons">-</strong></div>
+        </div>
     </div>
 
     <div class="shell">
@@ -321,6 +383,47 @@
                 redraw();
             });
         });
+
+        var HEALTH_POLL_MS = 2000;
+
+        function formatGiB(bytes) {
+            return (bytes / (1024 * 1024 * 1024)).toFixed(1);
+        }
+
+        function showHealth(healthy, status, cpu, memory, processes, daemons) {
+            document.getElementById('healthDot').classList.toggle('alert', !healthy);
+            document.getElementById('healthStatus').textContent = status;
+            document.getElementById('healthCpu').textContent = cpu;
+            document.getElementById('healthMemory').textContent = memory;
+            document.getElementById('healthProcesses').textContent = processes;
+            document.getElementById('healthDaemons').textContent = daemons;
+        }
+
+        function refreshHealth() {
+            fetch('/container-health')
+                .then(function(response) {
+                    if (!response.ok) {
+                        throw new Error('health request failed');
+                    }
+                    return response.json();
+                })
+                .then(function(health) {
+                    showHealth(
+                        health.healthy,
+                        health.healthy ? 'Healthy' : 'High usage',
+                        health.cpu_percent + '% of ' + health.cpu_count,
+                        formatGiB(health.memory_used) + ' / ' + formatGiB(health.memory_limit) + ' GiB',
+                        health.processes,
+                        health.frr_daemons
+                    );
+                })
+                .catch(function() {
+                    showHealth(false, 'Not reachable', '-', '-', '-', '-');
+                });
+        }
+
+        refreshHealth();
+        setInterval(refreshHealth, HEALTH_POLL_MS);
 
         socket.on('network_event', function(msg) {
             if (!msg) {
