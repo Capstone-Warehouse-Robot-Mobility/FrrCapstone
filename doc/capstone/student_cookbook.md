@@ -550,7 +550,7 @@ The route chart plots BGP EVPN route counts per leaf while the test runs. Every 
 | All EVPN routes | `show bgp l2vpn evpn route json` | `numPrefix` |
 | Prefixes received | `show bgp l2vpn evpn summary json` | Sum of `pfxRcd` over all peers |
 
-Use the buttons above the chart to switch metrics. The chart draws one line per leaf plus a dashed `total` line. The boxes below the chart show the latest fabric-wide total for each metric.
+Use the buttons above the chart to switch metrics. The chart draws one line per leaf plus a dashed `total` line. The boxes below the chart show the latest fabric-wide total for each metric. A small live view of the topology appears beside the chart, or above it on narrower screens.
 
 During host mobility, watch the RT-2 metric. When a host moves, the old leaf withdraws its MAC/IP route and the new leaf advertises it, so each leaf's line shows how it converges. Section 13.1 explains how to trigger a move.
 
@@ -581,7 +581,7 @@ Optional settings:
 | `ENABLE_LIVE_ROUTE_GRAPH=true\|false` | Enable or disable route sampling; default is `true` |
 | `ROUTE_SAMPLE_INTERVAL_SECONDS=<float>` | Sampling interval; default is `1.0`, minimum is `0.5` |
 | `VISUALIZER_URL=<url>` | Visualizer server address; default is `http://127.0.0.1:5000` |
-| `MOBILITY_HOLD_SECONDS=<float>` | How long the test keeps the topology up for the move button; default is `0` |
+| `MOBILITY_HOLD_SECONDS=<float>` | How long a test started by hand keeps the topology up for the move button; default is `0` |
 
 Example:
 
@@ -591,7 +591,7 @@ ROUTE_SAMPLE_INTERVAL_SECONDS=0.5 sudo -E pytest -s bgp_evpn_capstone/test_evpn_
 
 ### 13.1 Move All Hosts To The Next Leaf
 
-`move_hosts.py` moves all 8 hosts at the same time by moving each host's access port to the next leaf:
+`move_hosts.py` moves a group of hosts at the same time by moving each host's access port to the next leaf:
 
 ```text
 leaf1 -> leaf2 -> leaf3 -> leaf4 -> leaf1
@@ -605,18 +605,31 @@ The test always makes one move at the end of a run and checks that:
 - The other leaves in the ring point those hosts at the new VTEP.
 - Every host can still ping the Controller.
 
-To trigger moves from the browser, keep the topology running with `MOBILITY_HOLD_SECONDS`:
+To run moves from the browser, start the visualizer server, open `http://localhost:5000`, and open `http://localhost:5000/route-chart` in a second tab. You do not need to start the test yourself.
+
+Set these values before clicking the button:
+
+| Input | Meaning |
+| --- | --- |
+| Moves | How many moves to make, from 1 to 1000. All 8 hosts move one more leaf each time |
+| Interval (s) | Time from the end of one move to the start of the next, from 0 to 3600 seconds. A move ends when EVPN has converged and every host can reach the Controller |
+
+The status shows each move as it runs, then a summary with the slowest convergence time. This time starts when a move starts and includes about 1 second of host pings, so treat it as an upper limit.
+
+Four moves bring the hosts back to where they started.
+
+Click **BBM** (break-before-make) to start a run. The server starts the test, which takes about 40 seconds to bring up the fabric, then runs your moves and shuts down. The button stays grey for the whole run and turns blue again when the test has exited, ready for a new run. Each run starts with the hosts back on their original leaves. The test output is in `/tmp/visualizer_test.log`.
+
+To make several sets of moves on one running topology, start the test yourself with `MOBILITY_HOLD_SECONDS`:
 
 ```bash
 cd ~/frr/tests/topotests
 MOBILITY_HOLD_SECONDS=600 sudo -E pytest -s bgp_evpn_capstone/test_evpn_capstone.py
 ```
 
-Open `http://localhost:5000` and wait for the status under **Host Mobility** to show `Ready to move hosts`. Open `http://localhost:5000/route-chart` in a second tab, then click **BBM** (break-before-make) on the first page.
+The button then queues moves on that test and stays available between them. Moves stop early if the hold runs out.
 
-The hosts slide to their new leaves and the status shows the convergence time. This time starts when the move starts and includes about 1 second of host pings, so treat it as an upper limit. Each click moves the hosts one more leaf along the ring, so four clicks bring them back to where they started.
-
-The button is grey unless a test is holding the topology. If you change `visualizer_server.py` or the page templates, restart the visualizer server to pick up the change.
+If you change `visualizer_server.py` or the page templates, restart the visualizer server to pick up the change.
 
 ## 14. Troubleshooting
 
