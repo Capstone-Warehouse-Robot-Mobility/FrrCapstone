@@ -552,7 +552,7 @@ The route chart plots BGP EVPN route counts per leaf while the test runs. Every 
 
 Use the buttons above the chart to switch metrics. The chart draws one line per leaf plus a dashed `total` line. The boxes below the chart show the latest fabric-wide total for each metric.
 
-During host mobility, watch the RT-2 metric. When a host moves, the old leaf withdraws its MAC/IP route and the new leaf advertises it, so each leaf's line shows how it converges.
+During host mobility, watch the RT-2 metric. When a host moves, the old leaf withdraws its MAC/IP route and the new leaf advertises it, so each leaf's line shows how it converges. Section 13.1 explains how to trigger a move.
 
 Start the visualizer server first:
 
@@ -581,12 +581,42 @@ Optional settings:
 | `ENABLE_LIVE_ROUTE_GRAPH=true\|false` | Enable or disable route sampling; default is `true` |
 | `ROUTE_SAMPLE_INTERVAL_SECONDS=<float>` | Sampling interval; default is `1.0`, minimum is `0.5` |
 | `VISUALIZER_URL=<url>` | Visualizer server address; default is `http://127.0.0.1:5000` |
+| `MOBILITY_HOLD_SECONDS=<float>` | How long the test keeps the topology up for the move button; default is `0` |
 
 Example:
 
 ```bash
 ROUTE_SAMPLE_INTERVAL_SECONDS=0.5 sudo -E pytest -s bgp_evpn_capstone/test_evpn_capstone.py
 ```
+
+### 13.1 Move All Hosts To The Next Leaf
+
+`move_hosts.py` moves all 8 hosts at the same time by moving each host's access port to the next leaf:
+
+```text
+leaf1 -> leaf2 -> leaf3 -> leaf4 -> leaf1
+```
+
+Each host keeps its MAC and IP address. `leaf5` and the Controller do not take part because `leaf5` uses a different L2VNI and subnet.
+
+The test always makes one move at the end of a run and checks that:
+
+- Each new leaf learns its hosts as local.
+- The other leaves in the ring point those hosts at the new VTEP.
+- Every host can still ping the Controller.
+
+To trigger moves from the browser, keep the topology running with `MOBILITY_HOLD_SECONDS`:
+
+```bash
+cd ~/frr/tests/topotests
+MOBILITY_HOLD_SECONDS=600 sudo -E pytest -s bgp_evpn_capstone/test_evpn_capstone.py
+```
+
+Open `http://localhost:5000` and wait for the status under **Host Mobility** to show `Ready to move hosts`. Open `http://localhost:5000/route-chart` in a second tab, then click **BBM** (break-before-make) on the first page.
+
+The hosts slide to their new leaves and the status shows the convergence time. This time starts when the move starts and includes about 1 second of host pings, so treat it as an upper limit. Each click moves the hosts one more leaf along the ring, so four clicks bring them back to where they started.
+
+The button is grey unless a test is holding the topology. If you change `visualizer_server.py` or the page templates, restart the visualizer server to pick up the change.
 
 ## 14. Troubleshooting
 
