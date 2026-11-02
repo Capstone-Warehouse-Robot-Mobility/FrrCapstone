@@ -394,25 +394,21 @@ ip link set vni{l2vni} up
         )
 
 
-def _host_mac(octet):
-    "Return the MAC for a host address, written with its decimal digits."
-    digits = "{:012d}".format(octet)
-    return ":".join(digits[i : i + 2] for i in range(0, 12, 2))
-
-
 def _plan_added_host(leaf):
     """Add one host to LEAVES and return its name.
 
-    Added hosts take the lowest free address in the subnet and are named after
-    it, so host13 has address 45.0.0.13 and MAC 00:00:00:00:00:13. Checking MACs
-    also skips 45.0.0.51, whose MAC is the Controller's.
+    Added hosts continue the numbering of the leaf's own hosts, so host13 has
+    address 45.0.0.13 and MAC 00:00:00:00:00:13.
     """
     spec = LEAVES[leaf]
-    octet = next(n for n in range(2, 255) if _host_mac(n) not in HOST_MACS.values())
-    host = "host{}".format(octet)
+    number = len(spec["hosts"]) + 1
+    leaf_number = leaf[len("leaf") :]
+    host = "host{}{}".format(leaf_number, number)
+    octet = 10 * int(leaf_number) + number
     subnet = spec["gw"].rsplit(".", 1)[0]
-    spec["hosts"][host] = ("{}.{}/24".format(subnet, octet), _host_mac(octet))
-    HOST_MACS[host] = _host_mac(octet)
+    mac = "00:00:00:00:00:{:02d}".format(octet)
+    spec["hosts"][host] = ("{}.{}/24".format(subnet, octet), mac)
+    HOST_MACS[host] = mac
     return host
 
 
@@ -561,16 +557,12 @@ def test_evpn_vnis_present():
 
 def _prime_host_adjacencies(tgen):
     "Generate host traffic so every leaf learns its local host MAC/IP."
-    # Best effort: pinging the gateway triggers ARP so the leaf learns the host
-    # adjacency and originates a Type-2 route.
-    in_parallel(
-        lambda item: tgen.net[item[0]].cmd("ping -c 2 -W 1 {}".format(item[1])),
-        [
-            (host, spec["gw"])
-            for spec in LEAVES.values()
-            for host in spec["hosts"]
-        ],
-    )
+    for spec in LEAVES.values():
+        gw = spec["gw"]
+        for host in spec["hosts"]:
+            # Best effort: pinging the gateway triggers ARP so the leaf
+            # learns the host adjacency and originates a Type-2 route.
+            tgen.net[host].cmd("ping -c 2 -W 1 {}".format(gw))
 
 
 def _l2vni_host_macs(l2vni):
@@ -832,7 +824,6 @@ def _delete_hosts(tgen, placement, leaf, count):
     deleted = {}
     for host in reversed(_added_hosts(leaf)[-count:]):
         deleted[host] = LEAVES[leaf]["hosts"].pop(host)
-        del HOST_MACS[host]
         delete_host(tgen, host, leaf, placement.pop(host))
         _viz_post({"action": "DEL_NODE", "id": host})
     return deleted

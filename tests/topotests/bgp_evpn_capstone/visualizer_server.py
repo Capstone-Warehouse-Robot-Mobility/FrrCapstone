@@ -40,9 +40,7 @@ event_history = [{"action": "ADD_NODE", "id": leaf, "type": "vtep"} for leaf in 
 # it starts, and again between moves while it holds the topology. leaf5 serves a
 # different L2VNI and subnet, so it is left out, as it is from the moves.
 host_counts = {leaf: 0 for leaf in LEAVES if leaf != "leaf5"}
-# leaf1-leaf4 share 45.0.0.0/24: .2-.254, less the 8 built-in hosts and .51, whose
-# MAC is the Controller's.
-MAX_ADDED_HOSTS = 244
+MAX_ADDED_HOSTS = 8
 
 # Set by the page's move button and collected by the test that owns the topology.
 pending_move = None
@@ -105,8 +103,7 @@ def parse_host_change(body):
     except (KeyError, TypeError):
         return None
 
-    total = sum(host_counts.values()) + delta
-    if not isinstance(delta, int) or delta == 0 or count < 0 or total > MAX_ADDED_HOSTS:
+    if not isinstance(delta, int) or delta == 0 or not 0 <= count <= MAX_ADDED_HOSTS:
         return None
     return leaf, count
 
@@ -187,7 +184,7 @@ def added_hosts():
         change = parse_host_change(request.get_json(silent=True))
         if change is None:
             return {
-                "error": "leaf1-leaf4 can share up to {} added hosts".format(MAX_ADDED_HOSTS)
+                "error": "leaf1-leaf4 can have 0-{} added hosts".format(MAX_ADDED_HOSTS)
             }, 400
         leaf, count = change
         host_counts[leaf] = count
