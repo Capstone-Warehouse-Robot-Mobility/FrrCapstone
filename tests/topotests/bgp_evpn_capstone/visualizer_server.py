@@ -30,8 +30,19 @@ app = Flask(__name__)
 # this is convenient during local development and containerized test runs
 socketio = SocketIO(app, cors_allowed_origins="*")
 
+# Leaves are drawn before the first test so their host controls can be used.
+LEAVES = ["leaf{}".format(number) for number in range(1, 6)]
+
 # Topology events kept so browsers that connect late (or refresh) see the graph.
-event_history = []
+event_history = [{"action": "ADD_NODE", "id": leaf, "type": "vtep"} for leaf in LEAVES]
+
+# Hosts wanted on each leaf on top of its built-in ones. The test reads these when
+# it starts, and again between moves while it holds the topology. leaf5 serves a
+# different L2VNI and subnet, so it is left out, as it is from the moves.
+host_counts = {leaf: 0 for leaf in LEAVES if leaf != "leaf5"}
+# leaf1-leaf4 share 45.0.0.0/24: .2-.254, less the 8 built-in hosts and .51, whose
+# MAC is the Controller's.
+MAX_ADDED_HOSTS = 244
 
 # Set by the page's move button and collected by the test that owns the topology.
 pending_move = None
@@ -45,13 +56,14 @@ TEST_FILE = os.path.join(TEST_DIR, "test_evpn_capstone.py")
 TEST_LOG = "/tmp/visualizer_test.log"
 # Time allowed for the test to collect a request and for each move to finish.
 TEST_HOLD_MARGIN_SECONDS = 30
-MOVE_HOLD_MARGIN_SECONDS = 5
+MOVE_HOLD_MARGIN_SECONDS = 10
 
 
 @socketio.on('connect')
 def replay_history():
     for event in event_history:
         emit('network_event', event)
+    emit('network_event', {"action": "HOST_COUNTS", "counts": host_counts})
 
 # HTTP GET / serves the visualizer page.
 @app.route('/')
@@ -82,6 +94,21 @@ def parse_move_request(body):
     if not 1 <= moves <= MAX_MOVES or not 0 <= interval <= MAX_MOVE_INTERVAL_SECONDS:
         return None
     return {"moves": moves, "interval": interval}
+
+
+def parse_host_change(body):
+    """Return the leaf and its new added-host count, or None if the change is invalid."""
+    try:
+        leaf = body["leaf"]
+        delta = body["delta"]
+        count = host_counts[leaf] + delta
+    except (KeyError, TypeError):
+        return None
+
+    total = sum(host_counts.values()) + delta
+    if not isinstance(delta, int) or delta == 0 or count < 0 or total > MAX_ADDED_HOSTS:
+        return None
+    return leaf, count
 
 
 def publish_mobility_status(state, detail):
@@ -151,6 +178,21 @@ def move_hosts():
     publish_mobility_status("starting", "Starting test")
     start_test(move)
     return {"status": "started"}, 202
+
+
+@app.route('/hosts', methods=['GET', 'POST'])
+def added_hosts():
+    """Read the added-host counts, or change one leaf's count from the page."""
+    if request.method == 'POST':
+        change = parse_host_change(request.get_json(silent=True))
+        if change is None:
+            return {
+                "error": "leaf1-leaf4 can share up to {} added hosts".format(MAX_ADDED_HOSTS)
+            }, 400
+        leaf, count = change
+        host_counts[leaf] = count
+        socketio.emit('network_event', {"action": "HOST_COUNTS", "counts": host_counts})
+    return {"counts": host_counts}, 200
 
 
 @app.route('/mobility/next')

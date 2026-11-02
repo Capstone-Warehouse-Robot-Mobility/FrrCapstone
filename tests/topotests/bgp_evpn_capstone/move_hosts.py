@@ -9,7 +9,7 @@
 #
 
 """
-move_hosts.py: Move a group of hosts to the next leaf at the same time.
+move_hosts.py: Move a group of hosts to the next leaf, and delete added hosts.
 
 A move carries the leaf side of the host's veth pair (eth-<host>) from the old
 leaf's network namespace into the new leaf's bridge. The host keeps its MAC, IP
@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 def in_parallel(func, items):
     "Run func on every item at the same time, raising the first failure."
     items = list(items)
-    with ThreadPoolExecutor(max_workers=len(items)) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, len(items))) as pool:
         list(pool.map(func, items))
 
 
@@ -68,3 +68,18 @@ def move_hosts_to_next_leaf(tgen, placement, hosts, ring, l2br, gw):
     in_parallel(_move, moves)
     in_parallel(lambda host: _announce_host(tgen, host, gw), moves)
     return moves
+
+
+def delete_host(tgen, host, home_leaf, leaf):
+    """Delete a host from the running topology.
+
+    home_leaf is the leaf the host was cabled to, which is where topogen and
+    munet keep its link. leaf is where its access port is now.
+    """
+    port = "eth-{}".format(host)
+    tgen.net[leaf].cmd_raises("ip link delete {}".format(port))
+    del tgen.net.links["{}:eth0-{}:{}".format(host, home_leaf, port)]
+    del tgen.gears[home_leaf].links[port]
+    del tgen.gears[host]
+    tgen.net.configured_hosts.discard(host)
+    tgen.net.hosts.pop(host).delete()
