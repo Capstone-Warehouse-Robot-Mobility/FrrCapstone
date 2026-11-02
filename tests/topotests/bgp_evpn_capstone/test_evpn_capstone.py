@@ -30,8 +30,7 @@ This test validates that the fabric comes up:
   * the L2VPN EVPN sessions reach Established, and
   * every leaf has learned its L2VNI and the L3VNI (500).
 
-It then moves the L2VNI 1000 hosts to the next leaf (leaf1 -> leaf2 -> leaf3 ->
-leaf4 -> leaf1). leaf5 is not part of the ring because it serves a different
+It then moves the L2VNI 1000 hosts to randomly selected different leaves. leaf5 is not part of the ring because it serves a different
 L2VNI and subnet.
 
 The visualizer can add hosts to leaf1..leaf4. The test starts with the hosts set
@@ -64,7 +63,7 @@ sys.path.append(CWD)
 from lib import topotest
 from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
-from move_hosts import delete_host, in_parallel, move_hosts_to_next_leaf
+from move_hosts import delete_host, in_parallel, move_hosts_to_random_leaf, select_hosts
 
 pytestmark = [pytest.mark.bgpd, pytest.mark.evpn]
 
@@ -877,11 +876,12 @@ def _sync_added_hosts(tgen, placement):
 
 
 def _run_move(tgen, placement, hosts):
-    "Move hosts to the next leaf and return the seconds EVPN took to converge."
+    "Move selected hosts to random leaves and return the seconds EVPN took to converge."
     started = time.monotonic()
-    moves = move_hosts_to_next_leaf(
+    moves = move_hosts_to_random_leaf(
         tgen, placement, hosts, _mobile_leaves(), MOBILE_L2BR, MOBILE_GW
     )
+    logger.info("Random host moves: %s", moves)
     _viz_publish_moves(moves)
 
     _, result = topotest.run_and_expect(
@@ -908,6 +908,8 @@ def _run_move_request(tgen, placement, request, deadline):
     total = request["moves"]
     interval = request["interval"]
     slowest = 0.0
+    hosts = select_hosts(placement, request["robots"])
+    logger.info("Selected %d robots for this request: %s", len(hosts), sorted(hosts))
 
     for number in range(1, total + 1):
         if number > 1:
@@ -918,18 +920,21 @@ def _run_move_request(tgen, placement, request, deadline):
         if time.monotonic() >= deadline:
             return "Hold ended after {} of {} moves".format(number - 1, total)
 
-        _sync_added_hosts(tgen, placement)
-        _viz_mobility_status("running", "Move {} of {}".format(number, total))
-        slowest = max(slowest, _run_move(tgen, placement, sorted(placement)))
+        # Keep the cohort fixed; apply pending host changes between requests.
+        _viz_mobility_status(
+            "running", "Move {} of {} ({} robots)".format(number, total, len(hosts))
+        )
+        slowest = max(slowest, _run_move(tgen, placement, hosts))
 
     return "Finished {} moves of {} hosts, slowest converged in {:.2f}s".format(
-        total, len(placement), slowest
+        total, len(hosts), slowest
     )
 
 
 def _serve_move_requests(tgen, placement):
     "Run each button request until the hold expires; return any failures."
     failures = []
+    handled_request = False
     deadline = time.monotonic() + MOBILITY_HOLD_SECONDS
     logger.info("Holding topology for %.0fs for host moves", MOBILITY_HOLD_SECONDS)
     if not MOBILITY_RUN_ONCE:
@@ -941,6 +946,7 @@ def _serve_move_requests(tgen, placement):
             changed = _sync_added_hosts(tgen, placement)
             request = _viz_take_move_request()
             if request:
+                handled_request = True
                 summary = _run_move_request(tgen, placement, request, deadline)
         except Exception as error:  # pylint: disable=broad-except
             # Keep the topology up so the failure can be inspected.
@@ -957,11 +963,11 @@ def _serve_move_requests(tgen, placement):
             break
         time.sleep(0.5)
 
-    return failures
+    return failures, handled_request
 
 
 def test_host_mobility():
-    """Verify all L2VNI 1000 hosts can move to the next leaf at the same time.
+    """Verify all L2VNI 1000 hosts can move to random leaves concurrently.
 
     Each leaf must learn its new hosts as local, the other leaves must point at
     the new VTEP through RT-2, and every host must still reach the Controller
@@ -978,12 +984,13 @@ def test_host_mobility():
 
     try:
         failures = []
+        handled_request = False
         if MOBILITY_HOLD_SECONDS > 0:
-            failures = _serve_move_requests(tgen, placement)
+            failures, handled_request = _serve_move_requests(tgen, placement)
         assert not failures, failures
 
-        if not MOBILITY_RUN_ONCE:
-            _viz_mobility_status("running", "Moving all hosts to the next leaf")
+        if not MOBILITY_RUN_ONCE and not handled_request:
+            _viz_mobility_status("running", "Moving all hosts to random destination leaves")
             _run_move(tgen, placement, sorted(placement))
     finally:
         if not MOBILITY_RUN_ONCE:

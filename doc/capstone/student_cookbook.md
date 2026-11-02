@@ -589,17 +589,15 @@ Example:
 ROUTE_SAMPLE_INTERVAL_SECONDS=0.5 sudo -E pytest -s bgp_evpn_capstone/test_evpn_capstone.py
 ```
 
-### 13.1 Move All Hosts To The Next Leaf
+### 13.1 Move Selected Hosts To Random Leaves
 
-`move_hosts.py` moves a group of hosts at the same time by moving each host's access port to the next leaf:
+`move_hosts.py` moves selected hosts concurrently. Each host chooses a random
+destination from `leaf1` through `leaf4`, excluding its current leaf. Multiple
+hosts may choose the same destination. Each keeps its MAC and IP address.
+`leaf5` and the Controller do not take part because they use a different L2VNI
+and subnet.
 
-```text
-leaf1 -> leaf2 -> leaf3 -> leaf4 -> leaf1
-```
-
-Each host keeps its MAC and IP address. `leaf5` and the Controller do not take part because `leaf5` uses a different L2VNI and subnet.
-
-The test always makes one move at the end of a run and checks that:
+Without browser requests, the test makes one move of all mobile hosts. Each move checks that:
 
 - Each new leaf learns its hosts as local.
 - The other leaves in the ring point those hosts at the new VTEP.
@@ -611,12 +609,18 @@ Set these values before clicking the button:
 
 | Input | Meaning |
 | --- | --- |
-| Moves | How many moves to make, from 1 to 1000. All hosts on `leaf1` to `leaf4` move one more leaf each time |
+| Robots (N) | Exactly how many existing mobile hosts to move. The default is 8; use 1, 2, 4, 8, etc. Add hosts first for larger values |
+| Moves | How many random inter-leaf moves each selected robot makes, from 1 to 1000 |
 | Interval (s) | Time from the end of one move to the start of the next, from 0 to 3600 seconds. A move ends when EVPN has converged and every host can reach the Controller |
 
 The status shows each move as it runs, then a summary with the slowest convergence time. This time starts when a move starts and includes about 1 second of host pings, so treat it as an upper limit.
 
-Four moves bring the hosts back to where they started.
+The server rejects N greater than the configured mobile population. The test
+selects N distinct hosts randomly once per request and keeps that group fixed
+for all its moves. Unselected hosts stay in place. Selection and destinations
+are logged in the test output. Four moves do not necessarily return a robot to
+its starting leaf. A manually started test makes one automatic move of all mobile hosts only
+if no browser movement request was handled.
 
 Click **BBM** (break-before-make) to start a run. The server starts the test, which takes about 40 seconds to bring up the fabric, then runs your moves and shuts down. The button stays grey for the whole run and turns blue again when the test has exited, ready for a new run. Each run starts with the hosts back on their original leaves. The test output is in `/tmp/visualizer_test.log`.
 
@@ -636,7 +640,7 @@ The controls next to `leaf1` to `leaf4` add hosts to the fabric. `leaf5` has no 
 | When you click | What happens |
 | --- | --- |
 | No test is running | The count is saved and the next test starts with those hosts |
-| A test is running | The hosts are added or deleted as soon as the test is between moves |
+| A test is running | The hosts are added or deleted between movement requests, after the selected group finishes its moves |
 
 Added hosts continue the leaf's numbering, so the first host added to `leaf1` is `host13` with address `45.0.0.13` and MAC `00:00:00:00:00:13`. They behave like the other hosts: every check in the test covers them, and they move with the rest. After adding hosts, the test checks that the fabric learns them and that they can reach the Controller. After deleting hosts, it checks that no leaf still has their MAC or /32 route.
 

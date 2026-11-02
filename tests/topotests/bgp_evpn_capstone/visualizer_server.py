@@ -84,6 +84,10 @@ def health():
 def parse_move_request(body):
     """Return the validated move settings, or None if any are missing or out of range."""
     try:
+        raw_robots = body["robots"]
+        if isinstance(raw_robots, bool) or not str(raw_robots).isdigit():
+            return None
+        robots = int(raw_robots)
         moves = int(body["moves"])
         interval = float(body["interval"])
     except (KeyError, TypeError, ValueError):
@@ -91,7 +95,9 @@ def parse_move_request(body):
 
     if not 1 <= moves <= MAX_MOVES or not 0 <= interval <= MAX_MOVE_INTERVAL_SECONDS:
         return None
-    return {"moves": moves, "interval": interval}
+    if not 1 <= robots <= 8 + sum(host_counts.values()):
+        return None
+    return {"moves": moves, "interval": interval, "robots": robots}
 
 
 def parse_host_change(body):
@@ -157,8 +163,8 @@ def move_hosts():
     move = parse_move_request(request.get_json(silent=True))
     if move is None:
         return {
-            "error": "Use 1-{} moves and a 0-{}s interval".format(
-                MAX_MOVES, MAX_MOVE_INTERVAL_SECONDS
+            "error": "Use 1-{} robots, 1-{} moves and a 0-{}s interval".format(
+                8 + sum(host_counts.values()), MAX_MOVES, MAX_MOVE_INTERVAL_SECONDS
             )
         }, 400
     if pending_move:

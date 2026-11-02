@@ -9,7 +9,7 @@
 #
 
 """
-move_hosts.py: Move a group of hosts to the next leaf, and delete added hosts.
+move_hosts.py: Move selected hosts to random leaves, and delete added hosts.
 
 A move carries the leaf side of the host's veth pair (eth-<host>) from the old
 leaf's network namespace into the new leaf's bridge. The host keeps its MAC, IP
@@ -19,6 +19,7 @@ The namespaces belong to the pytest process that built the topology, so these
 functions run from test_evpn_capstone.py rather than as a standalone command.
 """
 
+import random
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -29,9 +30,24 @@ def in_parallel(func, items):
         list(pool.map(func, items))
 
 
-def next_leaf(leaf, ring):
-    "Return the leaf after this one, wrapping from the last leaf to the first."
-    return ring[(ring.index(leaf) + 1) % len(ring)]
+def select_hosts(placement, count, rng=None):
+    """Choose exactly count distinct mobile hosts for an entire request."""
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= len(placement):
+        raise ValueError("Robots must be between 1 and {}".format(len(placement)))
+    return (rng or random).sample(sorted(placement), count)
+
+
+def plan_random_moves(placement, hosts, leaves, rng=None):
+    """Choose another eligible leaf independently for each selected host."""
+    rng = rng or random
+    moves = {}
+    for host in hosts:
+        old_leaf = placement[host]
+        destinations = sorted(set(leaves) - {old_leaf})
+        if not destinations:
+            raise ValueError("No destination leaf available for {}".format(host))
+        moves[host] = (old_leaf, rng.choice(destinations))
+    return moves
 
 
 def _move_port(tgen, host, old_leaf, new_leaf, l2br):
@@ -52,13 +68,13 @@ def _announce_host(tgen, host, gw):
     tgen.net[host].cmd("ip neigh flush dev eth0; ping -c 2 -W 1 {}".format(gw))
 
 
-def move_hosts_to_next_leaf(tgen, placement, hosts, ring, l2br, gw):
-    """Move each host in hosts to the next leaf in ring.
+def move_hosts_to_random_leaf(tgen, placement, hosts, leaves, l2br, gw):
+    """Move each selected host to a random different eligible leaf.
 
     placement maps host name -> current leaf and is updated as ports move.
     Return a dict of host name -> (old leaf, new leaf).
     """
-    moves = {host: (placement[host], next_leaf(placement[host], ring)) for host in hosts}
+    moves = plan_random_moves(placement, hosts, leaves)
 
     def _move(host):
         old_leaf, new_leaf = moves[host]
