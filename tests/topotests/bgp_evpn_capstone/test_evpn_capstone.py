@@ -63,6 +63,7 @@ sys.path.append(CWD)
 from lib import topotest
 from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
+from host_allocation import host_identity, initial_hosts
 from move_hosts import delete_host, in_parallel, move_hosts_to_random_leaf, select_hosts
 
 pytestmark = [pytest.mark.bgpd, pytest.mark.evpn]
@@ -82,10 +83,7 @@ LEAVES = {
         "l2vni": 1000,
         "l2br": "br1000",
         "svi": "45.0.0.1/24",
-        "hosts": {
-            "host11": ("45.0.0.11/24", "00:00:00:00:00:11"),
-            "host12": ("45.0.0.12/24", "00:00:00:00:00:12"),
-        },
+        "hosts": initial_hosts("leaf1"),
         "gw": "45.0.0.1",
     },
     "leaf2": {
@@ -93,10 +91,7 @@ LEAVES = {
         "l2vni": 1000,
         "l2br": "br1000",
         "svi": "45.0.0.1/24",
-        "hosts": {
-            "host21": ("45.0.0.21/24", "00:00:00:00:00:21"),
-            "host22": ("45.0.0.22/24", "00:00:00:00:00:22"),
-        },
+        "hosts": initial_hosts("leaf2"),
         "gw": "45.0.0.1",
     },
     "leaf3": {
@@ -104,10 +99,7 @@ LEAVES = {
         "l2vni": 1000,
         "l2br": "br1000",
         "svi": "45.0.0.1/24",
-        "hosts": {
-            "host31": ("45.0.0.31/24", "00:00:00:00:00:31"),
-            "host32": ("45.0.0.32/24", "00:00:00:00:00:32"),
-        },
+        "hosts": initial_hosts("leaf3"),
         "gw": "45.0.0.1",
     },
     "leaf4": {
@@ -115,10 +107,7 @@ LEAVES = {
         "l2vni": 1000,
         "l2br": "br1000",
         "svi": "45.0.0.1/24",
-        "hosts": {
-            "host41": ("45.0.0.41/24", "00:00:00:00:00:41"),
-            "host42": ("45.0.0.42/24", "00:00:00:00:00:42"),
-        },
+        "hosts": initial_hosts("leaf4"),
         "gw": "45.0.0.1",
     },
     "leaf5": {
@@ -394,19 +383,11 @@ ip link set vni{l2vni} up
 
 
 def _plan_added_host(leaf):
-    """Add one host to LEAVES and return its name.
-
-    Added hosts continue the numbering of the leaf's own hosts, so host13 has
-    address 45.0.0.13 and MAC 00:00:00:00:00:13.
-    """
+    """Allocate the next unique slot in the leaf's reserved address range."""
     spec = LEAVES[leaf]
     number = len(spec["hosts"]) + 1
-    leaf_number = leaf[len("leaf") :]
-    host = "host{}{}".format(leaf_number, number)
-    octet = 10 * int(leaf_number) + number
-    subnet = spec["gw"].rsplit(".", 1)[0]
-    mac = "00:00:00:00:00:{:02d}".format(octet)
-    spec["hosts"][host] = ("{}.{}/24".format(subnet, octet), mac)
+    host, ip, mac = host_identity(leaf, number)
+    spec["hosts"][host] = (ip, mac)
     HOST_MACS[host] = mac
     return host
 

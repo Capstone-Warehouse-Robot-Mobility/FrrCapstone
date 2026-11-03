@@ -10,6 +10,9 @@ browser clients in real time.
 # standard library logging module used to configure Flask/Werkzeug log output
 from flask import Flask, render_template, request
 from flask_socketio import SocketIO, emit
+from host_allocation import (
+    BUILT_IN_HOSTS_PER_LEAF, MAX_ADDED_HOSTS, MAX_MOBILE_HOSTS, MOBILE_LEAVES,
+)
 import logging
 import os
 import subprocess
@@ -40,7 +43,6 @@ event_history = [{"action": "ADD_NODE", "id": leaf, "type": "vtep"} for leaf in 
 # it starts, and again between moves while it holds the topology. leaf5 serves a
 # different L2VNI and subnet, so it is left out, as it is from the moves.
 host_counts = {leaf: 0 for leaf in LEAVES if leaf != "leaf5"}
-MAX_ADDED_HOSTS = 8
 
 # Set by the page's move button and collected by the test that owns the topology.
 pending_move = None
@@ -67,7 +69,8 @@ def replay_history():
 @app.route('/')
 def index():
     # render templates/index.html and return it as the HTTP response
-    return render_template('index.html')
+    return render_template('index.html', max_mobile_hosts=MAX_MOBILE_HOSTS,
+                           max_added_hosts=MAX_ADDED_HOSTS)
 
 
 @app.route('/route-chart')
@@ -95,7 +98,7 @@ def parse_move_request(body):
 
     if not 1 <= moves <= MAX_MOVES or not 0 <= interval <= MAX_MOVE_INTERVAL_SECONDS:
         return None
-    if not 1 <= robots <= 8 + sum(host_counts.values()):
+    if not 1 <= robots <= len(MOBILE_LEAVES) * BUILT_IN_HOSTS_PER_LEAF + sum(host_counts.values()):
         return None
     return {"moves": moves, "interval": interval, "robots": robots}
 
@@ -164,7 +167,7 @@ def move_hosts():
     if move is None:
         return {
             "error": "Use 1-{} robots, 1-{} moves and a 0-{}s interval".format(
-                8 + sum(host_counts.values()), MAX_MOVES, MAX_MOVE_INTERVAL_SECONDS
+                len(MOBILE_LEAVES) * BUILT_IN_HOSTS_PER_LEAF + sum(host_counts.values()), MAX_MOVES, MAX_MOVE_INTERVAL_SECONDS
             )
         }, 400
     if pending_move:

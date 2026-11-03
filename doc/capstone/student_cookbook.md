@@ -635,16 +635,23 @@ The button then queues moves on that test and stays available between them. Move
 
 ### 13.2 Add And Delete Hosts
 
-The controls next to `leaf1` to `leaf4` add hosts to the fabric. `leaf5` has no control because it uses a different L2VNI and subnet. Type a number and click **+** to add that many hosts, or click **-** to delete that many. Each leaf can have up to 8 added hosts on top of its own 2, and the two built-in hosts cannot be deleted.
+The controls next to `leaf1` to `leaf4` add hosts to the fabric. `leaf5` has no control because it uses a different L2VNI and subnet. Type a number and click **+** to add that many hosts, or click **-** to delete that many. Each leaf can have up to 14 added hosts on top of its own 2 (16 per leaf, 64 mobile hosts total), and the two built-in hosts cannot be deleted.
 
 | When you click | What happens |
 | --- | --- |
 | No test is running | The count is saved and the next test starts with those hosts |
 | A test is running | The hosts are added or deleted between movement requests, after the selected group finishes its moves |
 
-Added hosts continue the leaf's numbering, so the first host added to `leaf1` is `host13` with address `45.0.0.13` and MAC `00:00:00:00:00:13`. They behave like the other hosts: every check in the test covers them, and they move with the rest. After adding hosts, the test checks that the fabric learns them and that they can reach the Controller. After deleting hosts, it checks that no leaf still has their MAC or /32 route.
+Added hosts continue the leaf's numbering, so the first host added to `leaf1` is `host13` with address `45.0.0.13` and MAC `02:00:00:00:00:0d`. They behave like the other hosts: every check in the test covers them, and they move with the rest. After adding hosts, the test checks that the fabric learns them and that they can reach the Controller. After deleting hosts, it checks that no leaf still has their MAC or /32 route.
 
 A host belongs to the leaf it was added on. Clicking **-** on `leaf1` deletes the newest `leaf1` host even if moves have carried it to another leaf, and each new test starts it back on `leaf1`.
+
+The reserved starting-address ranges are `45.0.0.11`–`45.0.0.26` for leaf1,
+`45.0.0.27`–`45.0.0.42` for leaf2, `45.0.0.43`–`45.0.0.58` for leaf3,
+and `45.0.0.59`–`45.0.0.74` for leaf4. All remain in the shared `/24` with
+gateway `45.0.0.1`. Robots keep their addresses and MACs when moving.
+To populate 16 robots per leaf, add 14 on each leaf before starting the test,
+then set Robots (N) to 64 to move them all. The default population remains 8.
 
 The counts stay until you change them or restart the visualizer server.
 
