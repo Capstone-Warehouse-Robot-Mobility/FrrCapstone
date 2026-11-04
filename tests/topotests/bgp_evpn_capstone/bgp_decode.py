@@ -27,8 +27,8 @@ def rt2_routes(data, operation, attributes):
                    vni=int.from_bytes(body[30+ip_size:33+ip_size], 'big'), **attributes)
 
 
-def decode_update(message):
-    """Return RT-2 entries from one complete BGP UPDATE, not one TCP packet."""
+def update_attributes(message):
+    """Validate a complete UPDATE and return its path attributes."""
     if len(message) < 19 or message[:16] != b'\xff'*16:
         raise ValueError('Invalid BGP header')
     size, kind = struct.unpack_from('!HB', message, 16)
@@ -46,16 +46,34 @@ def decode_update(message):
     attributes = message[offset+2:offset+2+attr_len]
     if len(attributes) != attr_len:
         raise ValueError('Truncated attributes')
-    values, families = {}, []
+    parsed = []
     while attributes:
         if len(attributes) < 3:
             raise ValueError('Truncated attribute header')
         flags, code = attributes[:2]
         header = 4 if flags & 16 else 3
+        if len(attributes) < header:
+            raise ValueError("Truncated extended attribute header")
         length = int.from_bytes(attributes[2:header], 'big')
         value, attributes = attributes[header:header+length], attributes[header+length:]
         if len(value) != length:
             raise ValueError('Truncated attribute')
+        parsed.append((code, value))
+    return parsed
+
+
+def is_evpn_eor(message):
+    """An EVPN MP_UNREACH with no NLRI, not a byte suffix in another attribute."""
+    attrs = update_attributes(message)
+    return (attrs == [(15, b"\x00\x19\x46")]
+            and message[19:21] == b'\x00\x00'
+            and len(message) == 23 + int.from_bytes(message[21:23], 'big'))
+
+
+def decode_update(message):
+    """Return RT-2 entries from one complete BGP UPDATE, not one TCP packet."""
+    values, families = {}, []
+    for code, value in update_attributes(message):
         if code == 16:
             if len(value) % 8:
                 raise ValueError('Invalid extended communities')

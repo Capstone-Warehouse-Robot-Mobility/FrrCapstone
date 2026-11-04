@@ -39,6 +39,27 @@ def write_run(root, run_id, profile, response_ms, bgpd_cpu, gaps, robots=8):
 
 
 class AnalyzeSweepTests(unittest.TestCase):
+    def test_old_and_new_collection_methods_are_not_averaged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, schema in [('aaaaaaaaaaaa', 2), ('bbbbbbbbbbbb', 3)]:
+                write_run(root, name, 'full', 100, 1, 0)
+                path = root / name / 'run.json'
+                metadata = json.loads(path.read_text())
+                metadata['schema_version'] = schema
+                path.write_text(json.dumps(metadata))
+            self.assertEqual(len(analyzer.aggregate(analyzer.load_runs(root))), 2)
+
+    def test_incomplete_baseline_run_is_not_averaged_into_workload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_run(root, 'aaaaaaaaaaaa', 'full', 100, 1, 1)
+            path = root / 'aaaaaaaaaaaa' / 'results.json'
+            result = json.loads(path.read_text())
+            result['ended'] = False
+            path.write_text(json.dumps(result))
+            self.assertEqual(analyzer.load_runs(root), [])
+
     def test_load_run_excludes_first_cpu_sample_and_sums_queries(self):
         with tempfile.TemporaryDirectory() as tmp:
             write_run(Path(tmp), 'aaaaaaaaaaaa', 'full', 120.0, 0.7, 1)

@@ -10,7 +10,7 @@ import socket
 import struct
 import time
 
-from bgp_decode import decode_update
+from bgp_decode import decode_update, is_evpn_eor
 
 
 def receive(sock, size):
@@ -30,15 +30,20 @@ def decode_bmp(kind, body):
         peer_type, flags, _, _, _, _, sec, usec = struct.unpack('!BB8s16sI4sII', body[:42])
         if peer_type != 3:
             raise ValueError('Collector expects Loc-RIB monitoring only')
+        view_id = body[2:10].hex()
+        if is_evpn_eor(body[42:]):
+            return [dict(kind="health", source="bmp", status="ready", view="loc-rib", view_id=view_id)]
         timestamp = sec + usec / 1e6 if sec else None
         return [dict(kind='rt2', source='bmp', view='loc-rib', source_timestamp=timestamp,
                      timestamp_precision_seconds=1, filtered=bool(flags & 128), **r)
                 for r in decode_update(body[42:])]
+    if kind in (2, 3) and body[0] != 3:
+        return []  # Ordinary BGP peers do not reset the Loc-RIB baseline.
     if kind == 2:
         # Peer Down is a normal BGP neighbor transition, not a collector loss.
-        return [dict(kind='health', source='bmp', status='peer_down', detail='BMP peer down (route view resyncs on peer up)')]
+        return [dict(kind='health', source='bmp', status='syncing', view='loc-rib', view_id=body[2:10].hex(), detail='BMP peer down (route view resyncs on peer up)')]
     if kind == 3:
-        return [dict(kind='health', source='bmp', status='syncing', detail='BMP initial state synchronization')]
+        return [dict(kind='health', source='bmp', status='syncing', view='loc-rib', view_id=body[2:10].hex(), detail='BMP initial state synchronization')]
     if kind == 5:
         raise ConnectionError('BMP termination')
     return []
@@ -68,9 +73,6 @@ def main():
                         event['received_monotonic'] = received
                         event['epoch'] = epoch
                         emit(event)
-                    # MP_UNREACH AFI/SAFI with empty NLRI marks end of initial sync.
-                    if kind == 0 and body[42:].endswith(b'\x80\x0f\x03\x00\x19\x46'):
-                        emit(dict(kind='health', source='bmp', status='ready', epoch=epoch))
         except (OSError, ValueError) as error:
             emit(dict(kind='health', source='bmp', status='gap', detail=str(error), epoch=epoch))
             time.sleep(1)

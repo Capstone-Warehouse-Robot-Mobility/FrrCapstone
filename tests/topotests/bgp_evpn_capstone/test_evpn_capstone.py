@@ -221,7 +221,8 @@ def _viz_publish_added_host(tgen, leaf, host):
 
 def _viz_publish_topology():
     "Send the fabric nodes and links to the visualizer, if it is running."
-    if not _viz_post({"action": "RESET"}):
+    if not _viz_post({"action": "RESET", "run_id": _monitor.run_id if _monitor else None,
+                      "experiment": EXPERIMENT.as_dict() if EXPERIMENT else {}}):
         logger.info("Visualizer not reachable at %s, skipping", VISUALIZER_URL)
         return False
 
@@ -1038,14 +1039,18 @@ def _run_experiment(tgen, placement):
     hosts = {h['host']: h for h in _monitor.hosts}
     _monitor.record('experiment', phase='warmup', settings=EXPERIMENT.as_dict())
     if _monitor.collect_bmp:
-        # Only the leaf VTEPs must be synced: they carry the robot routes.
-        # Spines are transit and legitimately stay in BMP "syncing" state.
+        # Connect after initial routing/adjacency tests, not during session startup.
+        _monitor.bmp_requested.set()
+        # The measurement requires complete baseline views at all mobile leaves.
         required = set(_monitor.observers)
         until = time.monotonic() + 60
         while time.monotonic() < until and not required <= _monitor.bmp_ready:
             time.sleep(.2)
         if not required <= _monitor.bmp_ready:
-            _monitor.record('health', source='bmp', status='gap', detail='BMP baseline not ready before workload')
+            missing = sorted(required - _monitor.bmp_ready)
+            detail = 'BMP baseline not ready: ' + ', '.join(missing)
+            _monitor.record('health', source='bmp', status='gap', detail=detail, missing_observers=missing)
+            pytest.fail(detail + '; workload was not started')
     _monitor.record('experiment', phase='started', settings=EXPERIMENT.as_dict())
 
     def move(host, move_id, scheduled):

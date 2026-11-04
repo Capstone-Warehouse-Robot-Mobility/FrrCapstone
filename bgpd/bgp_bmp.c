@@ -1572,8 +1572,12 @@ afibreak:
 					     bmp->syncrdpos = bgp_route_next(
 						     bmp->syncrdpos))
 						if (bgp_dest_get_bgp_table_info(
-							    bmp->syncrdpos))
+							    bmp->syncrdpos)) {
+							/* Advancing an RD emits no bytes. Continue
+							 * the snapshot instead of idling. */
+							pullwr_bump(pullwr);
 							return true;
+						}
 				}
 			eor:
 							bmp_eor_afi_safi(bmp, afi, safi,
@@ -1675,6 +1679,9 @@ afibreak:
 	if (bn)
 		bgp_dest_unlock_node(bn);
 
+	/* A non-selected path emits nothing for Loc-RIB-only monitoring.
+	 * Keep walking so the snapshot reaches its End-of-RIB marker. */
+	pullwr_bump(pullwr);
 	return true;
 }
 

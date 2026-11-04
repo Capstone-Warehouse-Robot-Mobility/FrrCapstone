@@ -53,11 +53,32 @@
             border-top: 1px solid #333;
             font-size: 13px;
             line-height: 1.6;
-            max-width: 200px;
+            max-width: 280px;
+            display: grid;
+            gap: 8px;
         }
 
-        #move-hosts { display: block; width: 100%; margin-top: 4px; padding: 6px; background: #4da6ff; border: none; border-radius: 4px; color: #121212; cursor: pointer; }
-        #move-hosts:disabled { background: #444; color: #999; cursor: default; }
+        .nav-button {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 12px;
+            border: 1px solid #29445e;
+            border-radius: 8px;
+            background: linear-gradient(135deg, #172536, #131b25);
+            color: #dcecff;
+            text-decoration: none;
+            font-size: 12px;
+            font-weight: 600;
+            line-height: 1.5;
+            transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+        }
+        .nav-button svg { width: 18px; height: 18px; flex-shrink: 0; color: #4da6ff; }
+        .nav-button .nav-arrow { margin-left: auto; color: #7da9d4; font-size: 18px; }
+        .nav-button:hover { background: #1d3249; border-color: #4da6ff; box-shadow: 0 0 14px rgba(77,166,255,0.12); }
+        .nav-button:focus-visible { outline: 2px solid #85c2ff; outline-offset: 3px; }
+        .nav-button:active { background: #25415d; }
+        @media (prefers-reduced-motion: reduce) { .nav-button { transition: none; } }
 
         /* one host control beside each leaf, placed by placeLeafControls(). */
         #leaf-control-layer { position: absolute; inset: 0; z-index: 7; pointer-events: none; overflow: hidden; }
@@ -85,7 +106,9 @@
         <h3 style="margin-top: 0;">EVPN Topology</h3>
 
         <!-- quick visual key for graph node categories. -->
-        <p>🔴 Spine <br>🔵 VTEP <br>🟢 Host <br>🟡 VM (Mobile)</p>
+        <p>🔴 Spine <br>🔵 VTEP <br>🟢 Robot / Controller</p>
+        <p id="topology-run">Waiting for a test</p>
+        <p>Links show physical attachment, not EVPN convergence.</p>
 
         <div id="packet-controls">
             <strong>Packet Overlay</strong>
@@ -93,16 +116,18 @@
             <div class="toggle-row"><input type="checkbox" id="toggle-unreach" checked><label for="toggle-unreach">Show UNREACH</label></div>
         </div>
 
-        <div id="mobility-controls">
-            <a href="/experiments" style="color: #4da6ff">Control-plane experiments &amp; scale results</a><br>
-            <a href="/mac-dad" style="color: #4da6ff">MAC &amp; DAD timeline</a><br>
-            <strong>Host Mobility</strong>
-            <div class="move-setting"><label for="robot-count">Robots (N)</label><input type="number" id="robot-count" min="1" max="{{ max_mobile_hosts }}" step="1" value="8"></div>
-            <div class="move-setting"><label for="move-count">Moves</label><input type="number" id="move-count" min="1" max="1000" step="1" value="1"></div>
-            <div class="move-setting"><label for="move-interval">Interval (s)</label><input type="number" id="move-interval" min="0" max="3600" step="0.5" value="5"></div>
-            <button id="move-hosts">BBM</button>
-            <div id="mobility-status">Ready to start a test</div>
-        </div>
+        <nav id="mobility-controls" aria-label="Monitoring pages">
+            <a href="/experiments" class="nav-button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4v16h16M8 15v-4m5 4V7m5 8v-6"/></svg>
+                <span>Control-plane experiments<br>&amp; scale results</span>
+                <span class="nav-arrow" aria-hidden="true">&#8250;</span>
+            </a>
+            <a href="/mac-dad" class="nav-button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+                <span>MAC &amp; DAD timeline</span>
+                <span class="nav-arrow" aria-hidden="true">&#8250;</span>
+            </a>
+        </nav>
     </div>
 
     <!-- container element where vis-network renders the topology graph -->
@@ -167,6 +192,8 @@
         var MIN_VTEP_SPACING = SPACING_X.vtep;
         var NODE_RADIUS = 25;
         var activePacketDots = [];
+        var experimentMode = false;
+        var topologyBuilding = true;
 
         function parseOrdinal(id, prefix) {
             if (!id.startsWith(prefix)) {
@@ -621,17 +648,17 @@
                 .then(function(response) {
                     return response.json().then(function(body) {
                         if (!response.ok) {
-                            mobilityStatus.textContent = leaf + ': ' + body.error;
+                            document.getElementById('topology-run').textContent = leaf + ': ' + body.error;
                         }
                     });
                 })
                 .catch(function() {
-                    mobilityStatus.textContent = 'Visualizer server not reachable';
+                    document.getElementById('topology-run').textContent = 'Visualizer server not reachable';
                 });
         }
 
         function addLeafControl(leaf) {
-            if (leafControls.has(leaf)) {
+            if (experimentMode || leafControls.has(leaf) || !nodes.get(leaf)) {
                 return;
             }
 
@@ -678,38 +705,29 @@
 
         network.on('afterDrawing', placeLeafControls);
 
-        var moveButton = document.getElementById('move-hosts');
-        var mobilityStatus = document.getElementById('mobility-status');
-
-        function setMobilityStatus(enabled, text) {
-            moveButton.disabled = !enabled;
-            mobilityStatus.textContent = text;
+        function showTopologyRun(msg) {
+            var settings = msg.experiment || {};
+            experimentMode = Object.keys(settings).length > 0;
+            var label = experimentMode
+                ? 'Experiment ' + (msg.run_id || '') + ' · ' + settings.robots + ' robots · ' + settings.leaves + ' mobile leaves'
+                : 'Manual topology';
+            document.getElementById('topology-run').textContent = label + ' · ' + (msg.phase || 'starting')
+                + (msg.phase === 'ended' ? ' (last attachment shown)' : '');
+            leafControlLayer.style.display = experimentMode ? 'none' : '';
         }
 
-        moveButton.addEventListener('click', function() {
-            setMobilityStatus(false, 'Requesting move');
-            fetch('/move-hosts', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    robots: document.getElementById('robot-count').value,
-                    moves: document.getElementById('move-count').value,
-                    interval: document.getElementById('move-interval').value
-                })
-            })
-                .then(function(response) {
-                    return response.json().then(function(body) {
-                        if (!response.ok) {
-                            setMobilityStatus(true, body.error);
-                        }
-                    });
-                })
-                .catch(function() {
-                    setMobilityStatus(true, 'Visualizer server not reachable');
-                });
-        });
-
         function resetTopology() {
+            topologyBuilding = true;
+            vmAnimations.forEach(function(frame) { cancelAnimationFrame(frame); });
+            vmAnimations.clear();
+            vmCurrentHost.clear();
+            hostToVms.clear();
+            hostVmSlots.clear();
+            activePacketDots.forEach(function(dot) { dot.remove(); });
+            activePacketDots = [];
+            leafControls.forEach(function(item) { item.control.remove(); });
+            leafControls.clear();
+            SPACING_X.vtep = MIN_VTEP_SPACING;
             nodes.clear();
             edges.clear();
             nodeTypeById.clear();
@@ -717,14 +735,18 @@
             hostLeaf.clear();
             typeToNodeIds = { spine: [], vtep: [], host: [] };
             configPanel.style.display = 'none';
-            setMobilityStatus(false, 'Test starting');
         }
 
-        var socket = io.connect('http://' + document.domain + ':' + location.port);
+        var socket = io.connect();
 
         socket.on('network_event', function(msg) {
             if (msg.action === 'RESET') {
                 resetTopology();
+                showTopologyRun(msg);
+            }
+            else if (msg.action === 'TOPOLOGY_RUN') {
+                showTopologyRun(msg);
+                topologyBuilding = false;
             }
             else if (msg.action === 'ADD_NODE') {
                 if (!nodes.get(msg.id)) {
@@ -785,6 +807,7 @@
                 if (isLeafHostLink(msg)) {
                     hostLeaf.set(msg.target, msg.source);
                     relayoutHostsByLeaf();
+                    if (topologyBuilding) network.fit();
                 }
             }
             else if (msg.action === 'DEL_LINK') {
@@ -810,7 +833,7 @@
             else if (msg.action === 'HOST_COUNTS') {
                 // Only the leaves listed here can take added hosts.
                 Object.keys(msg.counts).forEach(function(leaf) {
-                    if (!embedded) {
+                    if (!embedded && !experimentMode && nodes.get(leaf)) {
                         addLeafControl(leaf);
                         leafControls.get(leaf).added.textContent = msg.counts[leaf] + ' added';
                     }
@@ -824,13 +847,6 @@
                 if (configPanel.style.display === 'flex' && configTitle.textContent === msg.id) {
                     showNodeConfig(msg.id);
                 }
-            }
-            else if (msg.action === 'MOBILITY_STATUS') {
-                // Grey while a test runs; an empty detail keeps the last summary on screen.
-                setMobilityStatus(
-                    ['ready', 'done', 'failed', 'ended'].includes(msg.state),
-                    msg.detail || mobilityStatus.textContent
-                );
             }
         });
     </script>

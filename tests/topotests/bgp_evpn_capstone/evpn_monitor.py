@@ -63,6 +63,20 @@ def selected_entry(raw, key):
     return dict(entry, availability="available")
 
 
+def table_entry(raw, host, source):
+    """Extract a host from a complete table without treating an empty reply as healthy."""
+    key = host['mac'] if source == 'mac' else host['ip']
+    table = raw.get('macs', raw) if source == 'mac' else raw
+    if not isinstance(table, dict):
+        raise ValueError('Unexpected table schema')
+    if key in table:
+        return selected_entry({key: table[key]}, key)
+    count_key = 'numMacs' if source == 'mac' else 'numArpNd'
+    if count_key in raw:
+        return dict(availability='available', type='missing')
+    return dict(availability='unknown', detail='Table or VNI unavailable')
+
+
 class EvpnMonitor:
     def __init__(self, tgen, leaves, post, url, experiment=None, spines=None):
         self.tgen, self.post, self.url = tgen, post, url
@@ -84,19 +98,21 @@ class EvpnMonitor:
         self.enabled = os.environ.get("ENABLE_EVPN_MONITOR", "true").lower() == "true"
         self.run_id = uuid.uuid4().hex[:12]
         self.started = time.monotonic()
+        self.started_utc = time.time()
         self.path = Path(os.environ.get("EVPN_MONITOR_OUTPUT", "/tmp/capstone-monitor")) / self.run_id
         self.path.mkdir(parents=True)
         self.bmp_observers = self.observers + list(spines or {})
         binary = str(Path(next(iter(tgen.routers().values())).daemondir) / 'bgpd')
         build = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=5).stdout
         self.meta = dict(run_id=self.run_id, hosts=self.hosts, observers=self.observers,
-                         started_monotonic=self.started, started_utc=time.time(),
-                         schema_version=2, output=str(self.path), interval_seconds=5,
+                         started_monotonic=self.started, started_utc=self.started_utc,
+                         schema_version=3, output=str(self.path), interval_seconds=None,
                          commands_per_second=2, enabled=self.enabled,
                          kernel=os.uname().release, experiment=experiment.as_dict() if experiment else {},
                          profile=self.profile, build=build, coverage_build='--enable-gcov' in build,
                          vteps={n: s['lo'] for n, s in leaves.items()}, bmp_observers=self.bmp_observers,
-                         state_coverage='Rotating targeted samples; short transitions can be missed',
+                         state_coverage='Per-leaf MAC table snapshots at a shared 2 queries/s cap; IP and DAD snapshots every 60s. Short transitions can be missed',
+                         minimum_mac_round_seconds=len(self.observers) / 2,
                          bmp_timestamp_precision_seconds=1, overhead_qualified=False)
         (self.path / 'run.json').write_text(json.dumps(self.meta, indent=2))
         self.queue = queue.Queue(maxsize=8192)
@@ -115,8 +131,10 @@ class EvpnMonitor:
         self.extra_readers = []
         self.bmp_routes = {}
         self.bmp_ready = set()
+        self.bmp_requested = threading.Event()
+        if not experiment:
+            self.bmp_requested.set()
         self.listeners_stopping = False
-        self.sample_cursor = 0
         self.resource_previous = None
         self.assessment = Assessment(self.meta)
         self.writer = threading.Thread(target=self._write, daemon=True)
@@ -131,14 +149,18 @@ class EvpnMonitor:
         (self.path / 'run.json').write_text(json.dumps(self.meta, indent=2))
 
     def record(self, kind, **fields):
-        now = fields.pop('monotonic', time.monotonic())
+        clock_monotonic = time.monotonic()
+        wall_time = time.time()
+        now = fields.pop('monotonic', clock_monotonic)
         with self.lock:
             self.sequence += 1
             if kind == 'health' and fields.get('status') in ('gap', 'error'):
                 self.gaps += 1
             record = dict(kind=kind, run_id=self.run_id, sequence=self.sequence,
                           monotonic=now, elapsed=now-self.started,
-                          utc=datetime.now(timezone.utc).isoformat(), gaps_total=self.gaps, **fields)
+                          utc=datetime.fromtimestamp(wall_time, timezone.utc).isoformat(),
+                          clock_monotonic=clock_monotonic, wall_time=wall_time,
+                          gaps_total=self.gaps, **fields)
             try:
                 self.queue.put_nowait(record)
             except queue.Full:
@@ -268,9 +290,9 @@ class EvpnMonitor:
                 if event.get('source') == 'bmp':
                     with self.lock:
                         if kind == 'health':
-                            if event['status'] == 'ready':
+                            if event['status'] == 'ready' and event.get('view_id') == '0000000000000000':
                                 self.bmp_ready.add(observer)
-                            elif event['status'] in ('gap', 'error'):
+                            elif event['status'] in ('gap', 'error', 'connected', 'syncing'):
                                 self.bmp_ready.discard(observer)
                                 self.bmp_routes[observer] = {}
                         elif kind == 'rt2':
@@ -328,16 +350,18 @@ class EvpnMonitor:
             pass  # Keep collecting to disk while the UI is unavailable.
 
     def _collect(self):
-        next_sample = next_config = 0
+        next_config = 0
         restarts = 0
+        bmp_started = False
         was_enabled = None
         try:
-            if self.collect_bmp:
-                for leaf in self.bmp_observers:
-                    self._start_extra(leaf, 'bmp_stream.py', ['--raw', str(self.path / (leaf + '.bmp'))])
             for leaf in self.bmp_observers:
                 self._start_extra(leaf, 'router_observer.py', ['--log', str(Path(self.tgen.gears[leaf].gearlogdir) / 'zebra.log')])
             while not self.stop_event.is_set():
+                if self.collect_bmp and self.bmp_requested.is_set() and not bmp_started:
+                    for leaf in self.bmp_observers:
+                        self._start_extra(leaf, "bmp_stream.py", ["--raw", str(self.path / (leaf + ".bmp"))])
+                    bmp_started = True
                 self._control()
                 if self.enabled != was_enabled:
                     self.record('health', status='collecting' if self.enabled else 'paused',
@@ -359,39 +383,46 @@ class EvpnMonitor:
                         break
                 if self.collect_fdb and not self.children:
                     self._start_listeners()
-                    next_sample = next_config = 0
+                    next_config = 0
                 now = time.monotonic()
                 jobs = []
-                if self.collect_state and now >= next_config:
-                    jobs += [(leaf, 'dad', None, 'show evpn json') for leaf in self.observers]
-                    next_config = now + 60
-                if self.collect_state and now >= next_sample:
-                    # Rotate coverage while keeping the total query rate fixed.
-                    count = min(8, len(self.hosts))
-                    sampled_hosts = [self.hosts[(self.sample_cursor + i) % len(self.hosts)] for i in range(count)]
-                    self.sample_cursor = (self.sample_cursor + count) % len(self.hosts)
+                if self.collect_state:
+                    # One table query covers every tracked host on that leaf.
                     for leaf in self.observers:
-                        for host in sampled_hosts:
-                            jobs += [(leaf, 'mac', host, 'show evpn mac vni {} mac {} json'.format(host['vni'], host['mac'])),
-                                     (leaf, 'ip', host, 'show evpn arp-cache vni {} ip {} json'.format(host['vni'], host['ip']))]
-                for leaf, source, host, command in jobs:
+                        for vni in sorted({host['vni'] for host in self.hosts}):
+                            jobs.append((leaf, 'mac', vni, f'show evpn mac vni {vni} detail json'))
+                    if now >= next_config:
+                        for leaf in self.observers:
+                            jobs.append((leaf, 'dad', None, 'show evpn json'))
+                            for vni in sorted({host['vni'] for host in self.hosts}):
+                                jobs.append((leaf, 'ip', vni, f'show evpn arp-cache vni {vni} json'))
+                        next_config = now + 60
+                for leaf, source, vni, command in jobs:
                     self._control()
                     if self.stop_event.is_set() or not self.enabled:
                         break
                     fields = dict(observer=leaf, source=source, command=command)
-                    if host:
-                        fields.update(host)
                     try:
+                        # Timestamp after rate-limit waiting, immediately before the query.
+                        if self.stop_event.wait(max(0, self.next_query-time.monotonic())):
+                            break
                         began = time.monotonic() - self.started
                         raw = self._query(leaf, command)
+                        ended = time.monotonic()
                         if raw is None:
                             break
-                        state = selected_entry(raw, host['mac'] if source == 'mac' else host['ip']) if host else raw
-                        self.record('state', **fields, raw=raw, state=state, sample_started_elapsed=began)
+                        if source == 'dad':
+                            self.record('state', **fields, raw=raw, state=raw,
+                                        sample_started_elapsed=began, monotonic=ended)
+                        else:
+                            for host in self.hosts:
+                                if host['vni'] != vni:
+                                    continue
+                                state = table_entry(raw, host, source)
+                                self.record('state', **fields, **host, state=state,
+                                            sample_started_elapsed=began, monotonic=ended)
                     except Exception as error:
-                        self.record('state', **fields, state={'availability': 'error'}, error=str(error))
-                if jobs:
-                    next_sample = time.monotonic() + 5
+                        self.record('health', source='state', observer=leaf, status='error', detail=str(error))
                 with self.lock:
                     counts = {leaf: len(self.bmp_routes.get(leaf, {})) if leaf in self.bmp_ready else None
                               for leaf in self.bmp_observers}

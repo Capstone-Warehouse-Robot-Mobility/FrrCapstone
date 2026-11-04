@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 from collections import deque
 from experiment import Experiment
+from topology_state import TopologyState
 
 # suppress standard Werkzeug request logs to focus on mobility/debug messages
 log = logging.getLogger('werkzeug')
@@ -42,7 +43,35 @@ socketio = SocketIO(app, cors_allowed_origins="*")
 LEAVES = ["leaf{}".format(number) for number in range(1, 6)]
 
 # Topology events kept so browsers that connect late (or refresh) see the graph.
-event_history = [{"action": "ADD_NODE", "id": leaf, "type": "vtep"} for leaf in LEAVES]
+topology = TopologyState()
+topology_lock = threading.RLock()
+for leaf in LEAVES:
+    topology.apply({"action": "ADD_NODE", "id": leaf, "type": "vtep"})
+
+
+def publish_network_event(event):
+    with topology_lock:
+        topology.apply(event)
+        if event.get('action') == 'TOPOLOGY_RUN':
+            event = dict(topology.context)
+        socketio.emit('network_event', event)
+
+
+def publish_monitor_topology(data):
+    with topology_lock:
+        for event in topology.monitor_events(data):
+            if event['action'] == 'HOST_ATTACHED':
+                for change in topology.attachment_events(event['host'], event['leaf']):
+                    publish_network_event(change)
+            else:
+                publish_network_event(event)
+        if data['action'] == 'MONITOR_START' and not data.get('experiment'):
+            socketio.emit('network_event', {'action': 'HOST_COUNTS', 'counts': host_counts})
+
+
+def experiment_active():
+    with topology_lock:
+        return bool(topology.context.get('experiment')) and topology.context['phase'] != 'ended'
 
 # Hosts wanted on each leaf on top of its built-in ones. The test reads these when
 # it starts, and again between moves while it holds the topology. leaf5 serves a
@@ -179,9 +208,10 @@ def experiment_download(run_id, filename):
 
 @socketio.on('connect')
 def replay_history():
-    for event in event_history:
-        emit('network_event', event)
-    emit('network_event', {"action": "HOST_COUNTS", "counts": host_counts})
+    with topology_lock:
+        for event in topology.snapshot():
+            emit('network_event', event)
+        emit('network_event', {"action": "HOST_COUNTS", "counts": host_counts})
 
 # HTTP GET / serves the visualizer page.
 @app.route('/')
@@ -285,8 +315,7 @@ def parse_host_change(body):
 def publish_mobility_status(state, detail):
     """Send a button status to the page and keep it for browsers that connect later."""
     event = {"action": "MOBILITY_STATUS", "state": state, "detail": detail}
-    event_history.append(event)
-    socketio.emit('network_event', event)
+    publish_network_event(event)
 
 
 def test_is_running():
@@ -328,6 +357,9 @@ def move_hosts():
     """Queue one move request, starting the test if none is holding the topology."""
     global pending_move
 
+    if experiment_active():
+        return {'error': 'An experiment owns this topology. Use the Experiments page.'}, 409
+
     move = parse_move_request(request.get_json(silent=True))
     if move is None:
         return {
@@ -355,6 +387,8 @@ def move_hosts():
 def added_hosts():
     """Read the added-host counts, or change one leaf's count from the page."""
     if request.method == 'POST':
+        if experiment_active():
+            return {'error': 'Host counts are fixed for the active experiment.'}, 409
         change = parse_host_change(request.get_json(silent=True))
         if change is None:
             return {
@@ -386,18 +420,14 @@ def receive_event():
 
     if isinstance(data, dict) and data.get('action', '').startswith('MONITOR_'):
         if cache_monitor_event(data):
+            publish_monitor_topology(data)
             socketio.emit('network_event', data)
         return {'status': 'success'}, 200
 
-    if isinstance(data, dict):
-        if data.get('action') == 'RESET':
-            event_history.clear()
-        elif data.get('action') not in ('PACKET_FLOW', 'ROUTE_SAMPLE', 'ROUTE_SAMPLE_RESET'):
-            event_history.append(data)
-
     # emit one Socket.IO event named `network_event` to every connected client.
     # the frontend listens for this event and updates topology/animations.
-    socketio.emit('network_event', data)
+    if isinstance(data, dict):
+        publish_network_event(data)
 
     # return a simple JSON success response and HTTP 200 status code.
     return {"status": "success"}, 200

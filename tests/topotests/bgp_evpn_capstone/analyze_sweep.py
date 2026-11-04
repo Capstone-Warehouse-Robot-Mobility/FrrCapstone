@@ -65,6 +65,9 @@ def load_run(directory):
         summary = json.loads(results_path.read_text())
     except (OSError, ValueError):
         return None
+    # Baseline failures and in-progress runs are not workload measurements.
+    if summary.get('ended') is False:
+        return None
     settings = meta.get('experiment', {})
     resources = []
     if resources_path.is_file():
@@ -79,6 +82,7 @@ def load_run(directory):
     capture = summary.get('capture') or {}
     return dict(
         run_id=meta.get('run_id'),
+        measurement_schema=meta.get('schema_version', 2),
         profile=settings.get('profile'),
         workload=dict(
             robots=settings.get('robots'), active=settings.get('active'),
@@ -120,7 +124,7 @@ def load_runs(root):
 
 def _key(stats):
     workload = stats['workload']
-    return tuple(workload[k] for k in ('robots', 'active', 'leaves', 'cycles', 'interval', 'pattern'))
+    return tuple(workload[k] for k in ('robots', 'active', 'leaves', 'cycles', 'interval', 'pattern')) + (stats.get('measurement_schema', 2),)
 
 
 def aggregate(runs):
@@ -157,8 +161,10 @@ def compare(groups):
             gaps=_mean_field(reference, 'collection_gaps'),
             repeats=len(reference),
         )
-        workload = dict(zip(('robots', 'active', 'leaves', 'cycles', 'interval', 'pattern'), key))
+        workload = dict(zip(('robots', 'active', 'leaves', 'cycles', 'interval', 'pattern', 'measurement_schema'), key))
         label = 'r{robots}_a{active}_l{leaves}_c{cycles}_i{interval}_{pattern}'.format(**workload)
+        if workload['measurement_schema'] != 2:
+            label += '_m' + str(workload['measurement_schema'])
         rows = []
         for profile, runs in sorted(profiles.items()):
             base = dict(
@@ -206,7 +212,7 @@ def write_summary(root, comparison):
             for field, value in profile['delta'].items():
                 row['d_' + field] = value
             rows.append(row)
-    fields = ['robots', 'active', 'leaves', 'cycles', 'interval', 'pattern', 'profile',
+    fields = ['robots', 'active', 'leaves', 'cycles', 'interval', 'pattern', 'measurement_schema', 'profile',
               'repeats', 'response_p95_upper_ms', 'd_response_p95_upper_ms', 'late_fraction',
               'actual_moves_per_second', 'propagation_p95_ms', 'bgpd_cpu', 'd_bgpd_cpu',
               'zebra_cpu', 'd_zebra_cpu', 'collector_cpu', 'd_collector_cpu', 'bgpd_rss',

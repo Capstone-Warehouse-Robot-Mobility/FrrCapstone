@@ -102,6 +102,7 @@ function renderSelected() {
     const meta=snapshot.meta;
     $('selected-title').textContent=`Run ${selected}`;
     $('coverage').textContent=`${meta.hosts.length} event-tracked robots; ${meta.observers.join(', ')}. ${meta.state_coverage || 'FRR state is sampled'}. BMP describes BGP state; it can combine intermediate changes.`;
+    $('coverage').textContent += ` Deadline coverage: ${run.known || 0}/${(run.known || 0)+(run.unknown || 0)} classifiable leaf/move observations. MAC sample interval p95: ${fmt(run.mac_sample_interval_p95_ms)} ms. First-correct-sample bounds are not convergence latency.`;
     $('alerts').replaceChildren();
     const derived = [];
     if(meta.coverage_build)derived.push(['Code-coverage build: use this run for validation, not a production capacity claim.','warning']);
@@ -109,13 +110,15 @@ function renderSelected() {
     if(run.generator_misses)derived.push([`${run.generator_misses} scheduled move(s) were missed by the generator; requested load was not achieved.`,'warning']);
     if(run.counts?.late)derived.push([`${run.counts.late} leaf/move observation(s) prove state was late beyond the configured deadline.`,'problem']);
     if(run.dad_entities)derived.push([`${run.dad_entities} MAC/IP entit(ies) were flagged by DAD.`,'warning']);
+    if(run.capture?.clock_discontinuities)derived.push([`${run.capture.clock_discontinuities} wall/monotonic clock discontinuities; affected propagation timings are withheld.`, 'unknown']);
+    if(run.capture?.unmeasured)derived.push([`${run.capture.unmeasured} packet path assessments unmeasured. Reasons: ${JSON.stringify(run.capture.correlation_reasons || {})}`, 'unknown']);
     if(run.capture?.errors?.length)derived.push([run.capture.errors.join('; '),'unknown']);
     (run.alerts||[]).forEach(a=>derived.push([a.message,a.level]));
     derived.forEach(([message,level])=>text('div',message,$('alerts'),`alert ${level}`));
     if(!derived.length)text('div','No issue has been established from the available observations. Check coverage and timing resolution.',$('alerts'),'alert');
     $('cards').replaceChildren();
     [[fmt(run.actual_moves_per_second),'Actual moves/s'],[fmt(run.capture?.propagation_p95_ms),'RT-2 propagation p95 (ms)'],
-     [fmt(run.sampled_response_p95_upper_ms),'Sampled response p95 upper bound (ms)'],[run.generator_misses,'Generator misses'],
+     [fmt(run.sampled_response_p95_upper_ms),'First-correct-sample p95 upper bound (ms)'],[run.generator_misses,'Generator misses'],
      [run.unknown,'Unclassified leaf/move outcomes']].forEach(([v,l])=>{const c=text('div','',$('cards'),'card');text('strong',v,c);text('span',l,c);});
     const host=meta.hosts.find(h=>h.host===$('tracked').value);
     const events=snapshot.records.filter(r=>r.host===host?.host || r.mac===host?.mac || r.kind==='health');

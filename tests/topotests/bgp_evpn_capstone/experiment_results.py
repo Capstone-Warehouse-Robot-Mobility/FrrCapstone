@@ -25,6 +25,8 @@ class Assessment:
         self.dad = set()
         self.ended = False
         self.last_time = 0
+        self.last_samples = {}
+        self.sample_intervals = []
 
     def ingest(self, r):
         self.last_time = max(self.last_time, r['elapsed'])
@@ -83,6 +85,12 @@ class Assessment:
             move['failed'] = True
 
     def _state(self, r):
+        sample_key = (r.get('host'), r.get('observer'))
+        sampled = r.get('sample_started_elapsed', r['elapsed'])
+        previous = self.last_samples.get(sample_key)
+        if previous is not None and sampled > previous:
+            self.sample_intervals.append((sampled - previous) * 1000)
+        self.last_samples[sample_key] = sampled
         move = self.current.get(r.get('host'))
         if not move or move['stimulus'] is None:
             return
@@ -146,11 +154,17 @@ class Assessment:
         alerts = list(self.alerts.values())[-50:]
         if counts.get('late'):
             alerts.insert(0, dict(level='problem', message=f"{counts['late']} leaf/move observations prove state was late beyond the configured deadline."))
+        if self.sample_intervals and percentile(self.sample_intervals) > settings.get('deadline', 2) * 1000:
+            alerts.append(dict(level='unknown', message='MAC sampling intervals exceed the state deadline; first-correct-sample bounds are not convergence latency.'))
         if unknown:
             alerts.append(dict(level='unknown', message=f'{unknown} leaf/move outcomes cannot be classified at the available sampling resolution.'))
         return dict(run_id=self.meta['run_id'], experiment=settings, ended=self.ended,
                     started_utc=self.meta.get('started_utc'), output=self.meta.get('output'),
                     build=self.meta.get('build'), counts=counts, known=known, unknown=unknown,
+                    state_assessments=known+unknown,
+                    deadline_coverage_fraction=known/(known+unknown) if known+unknown else None,
+                    mac_sample_interval_p95_ms=percentile(self.sample_intervals),
+                    first_correct_sample_p95_upper_ms=percentile(upper),
                     late_fraction=counts.get('late', 0)/known if known else None,
                     sampled_response_p95_upper_ms=percentile(upper),
                     sampled_response_median_upper_ms=percentile(upper, .5),
@@ -164,7 +178,7 @@ class Assessment:
 
 COMMON = ['run_id', 'sequence', 'elapsed', 'utc', 'observer', 'source', 'host', 'mac', 'ip', 'vni']
 FIELDS = {
-    'moves': COMMON + ['move_id', 'phase', 'old_leaf', 'new_leaf', 'scheduled_monotonic', 'monotonic', 'error', 'reason'],
+    'moves': COMMON + ['move_id', 'phase', 'old_leaf', 'new_leaf', 'scheduled_monotonic', 'monotonic', 'clock_monotonic', 'wall_time', 'error', 'reason'],
     'rt2': COMMON + ['operation', 'view', 'rd', 'esi', 'ethernet_tag', 'next_hop', 'mobility_sequence', 'source_timestamp', 'timestamp_precision_seconds', 'epoch', 'interface', 'direction'],
     'mac_dad': COMMON + ['sample_started_elapsed', 'availability', 'type', 'remoteVtep', 'intf', 'localSequence', 'remoteSequence', 'detectionCount', 'isDuplicate', 'isDuplicateAddrDetection', 'maxMoves', 'detectionTime', 'isDetectionFreeze', 'detectionFreezeTime', 'message'],
     'fdb': COMMON + ['operation', 'baseline', 'interface', 'ifindex', 'master', 'vlan', 'remote_vtep', 'flags', 'state', 'returned'],

@@ -5,6 +5,8 @@ stopped. Packet timestamps describe observation at an interface, not FRR's
 decision time. Capture loss or ambiguous correspondence invalidates timing.
 """
 import csv
+from collections import Counter
+from datetime import datetime
 import json
 from pathlib import Path
 import signal
@@ -174,40 +176,85 @@ def analyze_captures(directory, meta, errors=()):
         writer = csv.DictWriter(stream, fields, extrasaction='ignore')
         writer.writeheader()
         writer.writerows(records)
-    moves = []
     with (directory / 'observations.jsonl').open() as stream:
-        for line in stream:
-            r = json.loads(line)
-            if r['kind'] == 'move' and r.get('phase') == 'announcement_started':
-                moves.append(r)
-    results = []
-    for index, move in enumerate(moves):
-        begin = meta['started_utc'] + move['elapsed']
-        later = [m for m in moves[index+1:] if m['host'] == move['host']]
-        end = meta['started_utc'] + later[0]['elapsed'] if later else float('inf')
-        ads = [r for r in records if begin <= r['source_timestamp'] < end and
-               r['operation'] == 'advertise' and r.get('mac') == move['mac'] and r.get('ip') == move['ip']]
-        for observer in meta['observers']:
-            if observer == move['new_leaf']:
-                continue
-            for interface in points.get(observer, {}).get('interfaces', []):
-                sent = [r for r in ads if r['observer'] == move['new_leaf'] and r['direction'] == 'tx' and r['interface'] == interface]
-                received = [r for r in ads if r['observer'] == observer and r['direction'] == 'rx' and r['interface'] == interface]
-                candidates = [(tx, rx) for tx in sent for rx in received if route_key(tx) == route_key(rx)
-                              and tx.get('mobility_sequence') == rx.get('mobility_sequence')
-                              and rx['source_timestamp'] >= tx['source_timestamp']]
-                status = 'observation_gap' if problems else 'matched' if len(candidates) == 1 else 'ambiguous' if candidates else 'not_observed'
-                delay = (candidates[0][1]['source_timestamp']-candidates[0][0]['source_timestamp'])*1000 if status == 'matched' else None
-                results.append(dict(run_id=meta['run_id'], move_id=move['move_id'], host=move['host'],
-                                    source_leaf=move['new_leaf'], observer=observer, path=interface,
-                                    status=status, propagation_ms=delay))
+        observations = [json.loads(line) for line in stream]
+    results, clock_gaps = correlate_moves(records, observations, points, meta, bool(problems))
     with (directory / 'propagation.csv').open('w', newline='') as stream:
-        fields = ['run_id', 'move_id', 'host', 'source_leaf', 'observer', 'path', 'status', 'propagation_ms']
+        fields = ['run_id', 'move_id', 'host', 'source_leaf', 'observer', 'path', 'status', 'reason', 'propagation_ms']
         writer = csv.DictWriter(stream, fields)
         writer.writeheader()
         writer.writerows(results)
     return dict(status='incomplete' if problems else 'decoded', errors=problems,
                 rt2_observations=len(records), matched=len([r for r in results if r['status'] == 'matched']),
                 unmeasured=len([r for r in results if r['status'] != 'matched']),
+                correlation_reasons=dict(Counter(r['reason'] for r in results)),
+                clock_discontinuities=len(clock_gaps),
                 propagation_p95_ms=percentile([r['propagation_ms'] for r in results]),
                 timing='Software packet timestamps on one lab host; reception is not route installation.')
+
+
+def event_wall_time(record):
+    # Never infer packet time from a single run-start wall/monotonic offset.
+    if record.get('wall_time') is not None:
+        return record['wall_time']
+    if record.get('utc'):
+        return datetime.fromisoformat(record['utc']).timestamp()
+    return None
+
+
+def clock_discontinuities(observations, tolerance=.05):
+    anchors = []
+    for r in observations:
+        wall = event_wall_time(r)
+        mono = r.get('clock_monotonic')
+        # Old journals only have a reliable contemporaneous pair on move/phase records.
+        if mono is None and r.get('kind') in ('move', 'experiment'):
+            mono = r.get('monotonic')
+        if wall is not None and mono is not None:
+            anchors.append((mono, wall))
+    anchors.sort()
+    return [(before[0], after[0]) for before, after in zip(anchors, anchors[1:])
+            if abs((after[1]-before[1])-(after[0]-before[0])) > tolerance]
+
+
+def correlate_moves(records, observations, points, meta, capture_gap=False):
+    moves = sorted((r for r in observations if r['kind'] == 'move'
+                    and r.get('phase') == 'announcement_started'), key=lambda r: r['monotonic'])
+    starts = [r for r in observations if r['kind'] == 'move' and r.get('phase') == 'started']
+    clock_gaps = clock_discontinuities(observations)
+    results = []
+    for move in moves:
+        begin = event_wall_time(move)
+        later = [r for r in starts if r['host'] == move['host'] and r['monotonic'] > move['monotonic']]
+        following = min(later, key=lambda r: r['monotonic']) if later else None
+        end = event_wall_time(following) if following else float('inf')
+        stop_mono = following['monotonic'] if following else max((r.get('monotonic', 0) for r in observations), default=move['monotonic'])
+        clock_gap = any(a <= stop_mono and b >= move['monotonic'] for a, b in clock_gaps)
+        valid_clock = begin is not None and end is not None and end > begin
+        ads = [r for r in records if valid_clock and begin <= r['source_timestamp'] < end
+               and r['operation'] == 'advertise' and r.get('mac') == move['mac']
+               and r.get('ip') == move['ip']
+               and r.get('next_hop') == meta['vteps'][move['new_leaf']]]
+        for observer in meta['observers']:
+            if observer == move['new_leaf']:
+                continue
+            for interface in points.get(observer, {}).get('interfaces', []):
+                sent = [r for r in ads if r['observer'] == move['new_leaf'] and r['direction'] == 'tx' and r['interface'] == interface]
+                received = [r for r in ads if r['observer'] == observer and r['direction'] == 'rx' and r['interface'] == interface]
+                identities = [(tx, rx) for tx in sent for rx in received if route_key(tx) == route_key(rx)]
+                sequences = [(tx, rx) for tx, rx in identities if tx.get('mobility_sequence', 0) == rx.get('mobility_sequence', 0)]
+                candidates = [(tx, rx) for tx, rx in sequences if rx['source_timestamp'] >= tx['source_timestamp']]
+                reason = ('missing_event_timestamp' if not valid_clock else
+                          'no_source_advertisement' if not sent else
+                          'no_destination_advertisement' if not received else
+                          'route_identity_mismatch' if not identities else
+                          'mobility_sequence_mismatch' if not sequences else
+                          'timestamp_order_mismatch' if not candidates else
+                          'ambiguous_candidates' if len(candidates) > 1 else 'matched')
+                status = ('observation_gap' if capture_gap else 'clock_discontinuity' if clock_gap else
+                          'matched' if reason == 'matched' else 'unmeasured')
+                delay = (candidates[0][1]['source_timestamp']-candidates[0][0]['source_timestamp'])*1000 if status == 'matched' else None
+                results.append(dict(run_id=meta['run_id'], move_id=move['move_id'], host=move['host'],
+                                    source_leaf=move['new_leaf'], observer=observer, path=interface,
+                                    status=status, reason=reason, propagation_ms=delay))
+    return results, clock_gaps

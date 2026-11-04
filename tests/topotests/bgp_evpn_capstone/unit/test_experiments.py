@@ -47,9 +47,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(r['timestamp_precision_seconds'], 1)
 
     def test_bmp_peer_down_is_not_a_collection_gap(self):
-        event = decode_bmp(2, b'\x00' * 42)[0]
-        self.assertEqual(event['status'], 'peer_down')
-        self.assertNotEqual(event['status'], 'gap')
+        self.assertEqual(decode_bmp(2, b'\x00' * 42), [])
+        event = decode_bmp(2, b'\x03' + b'\x00' * 41)[0]
+        self.assertEqual(event['status'], 'syncing')
 
     def test_tcp_split_multiple_pdus_retransmit_and_out_of_order(self):
         stream = TcpBgpStream()
