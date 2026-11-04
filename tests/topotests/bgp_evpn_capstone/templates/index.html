@@ -47,10 +47,35 @@
         .toggle-row { display: flex; align-items: center; gap: 8px; }
         .toggle-row input { accent-color: #4da6ff; }
 
+        #mobility-controls {
+            margin-top: 10px;
+            padding-top: 10px;
+            border-top: 1px solid #333;
+            font-size: 13px;
+            line-height: 1.6;
+            max-width: 200px;
+        }
+
+        #move-hosts { display: block; width: 100%; margin-top: 4px; padding: 6px; background: #4da6ff; border: none; border-radius: 4px; color: #121212; cursor: pointer; }
+        #move-hosts:disabled { background: #444; color: #999; cursor: default; }
+
+        /* one host control beside each leaf, placed by placeLeafControls(). */
+        #leaf-control-layer { position: absolute; inset: 0; z-index: 7; pointer-events: none; overflow: hidden; }
+        .leaf-control { position: absolute; transform: translateY(-50%); pointer-events: auto; text-align: center; font-size: 11px; background: rgba(0,0,0,0.7); border: 1px solid #333; border-radius: 4px; padding: 3px; white-space: nowrap; }
+        .leaf-control input { width: 34px; background: #222; border: 1px solid #555; border-radius: 4px; color: white; padding: 1px 2px; }
+        .leaf-control button { width: 20px; padding: 0; background: #4da6ff; border: none; border-radius: 4px; color: #121212; cursor: pointer; }
+        body.embedded #leaf-control-layer { display: none; }
+
+        .move-setting { display: flex; justify-content: space-between; align-items: center; margin-top: 4px; }
+        .move-setting input { width: 64px; background: #222; border: 1px solid #555; border-radius: 4px; color: white; padding: 2px 4px; }
+
         #config-panel { display: none; position: absolute; top: 10px; right: 10px; bottom: 10px; width: 45vw; z-index: 10; background: rgba(0,0,0,0.85); border: 1px solid #333; border-radius: 8px; padding: 15px; box-sizing: border-box; flex-direction: column; }
         #config-panel header { display: flex; justify-content: space-between; align-items: center; }
         #config-panel pre { flex: 1; overflow: auto; margin: 10px 0 0; font-size: 12px; white-space: pre; }
         #config-close { background: none; border: 1px solid #666; color: white; cursor: pointer; border-radius: 4px; }
+
+        /* the route chart embeds this page as a small live topology window. */
+        body.embedded #overlay { display: none; }
     </style>
 </head>
 <body>
@@ -67,11 +92,21 @@
             <div class="toggle-row"><input type="checkbox" id="toggle-reach" checked><label for="toggle-reach">Show REACH</label></div>
             <div class="toggle-row"><input type="checkbox" id="toggle-unreach" checked><label for="toggle-unreach">Show UNREACH</label></div>
         </div>
+
+        <div id="mobility-controls">
+            <strong>Host Mobility</strong>
+            <div class="move-setting"><label for="robot-count">Robots (N)</label><input type="number" id="robot-count" min="1" max="{{ max_mobile_hosts }}" step="1" value="8"></div>
+            <div class="move-setting"><label for="move-count">Moves</label><input type="number" id="move-count" min="1" max="1000" step="1" value="1"></div>
+            <div class="move-setting"><label for="move-interval">Interval (s)</label><input type="number" id="move-interval" min="0" max="3600" step="0.5" value="5"></div>
+            <button id="move-hosts">BBM</button>
+            <div id="mobility-status">Ready to start a test</div>
+        </div>
     </div>
 
     <!-- container element where vis-network renders the topology graph -->
     <div id="mynetwork"></div>
     <div id="packet-layer"></div>
+    <div id="leaf-control-layer"></div>
 
     <div id="config-panel">
         <header><h3 id="config-title" style="margin: 0;"></h3><button id="config-close">Close</button></header>
@@ -109,6 +144,7 @@
         var vmAnimations = new Map();
         var nodeTypeById = new Map();
         var hostVmSlots = new Map();
+        var hostLeaf = new Map();
         var typeToNodeIds = {
             spine: [],
             vtep: [],
@@ -126,6 +162,8 @@
         var HOST_VM_COL_SPACING = 68;
         var HOST_VM_ROW_SPACING = 70;
         var MAX_ACTIVE_PACKET_DOTS = 180;
+        var MIN_VTEP_SPACING = SPACING_X.vtep;
+        var NODE_RADIUS = 25;
         var activePacketDots = [];
 
         function parseOrdinal(id, prefix) {
@@ -187,6 +225,10 @@
 
             typeToNodeIds[type].push(id);
             typeToNodeIds[type].sort(function(a, b) {
+                // The Controller sits behind leaf5, so keep it at the right end of the host row.
+                if (a === 'controller' || b === 'controller') {
+                    return (a === 'controller') - (b === 'controller');
+                }
                 var prefix = (type === 'spine') ? 'spine' : type;
                 return parseOrdinal(a, prefix) - parseOrdinal(b, prefix);
             });
@@ -218,14 +260,16 @@
                 Math.max(ANIMATION_MIN_MS, distance * ANIMATION_MS_PER_PIXEL)
             );
 
-            if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) {
-                nodes.update({ id: id, x: targetX, y: targetY, fixed: { x: true, y: true }, physics: false });
-                return;
-            }
-
+            // A running animation has an older target, so stop it even if this node stays put.
             var existing = vmAnimations.get(id);
             if (existing) {
                 cancelAnimationFrame(existing);
+                vmAnimations.delete(id);
+            }
+
+            if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) {
+                nodes.update({ id: id, x: targetX, y: targetY, fixed: { x: true, y: true }, physics: false });
+                return;
             }
 
             var started = performance.now();
@@ -494,6 +538,36 @@
             });
         }
 
+        function isLeafHostLink(msg) {
+            return nodeTypeById.get(msg.source) === 'vtep' && nodeTypeById.get(msg.target) === 'host';
+        }
+
+        // Group the host row by current leaf, so a leaf can hold any number of hosts.
+        function relayoutHostsByLeaf() {
+            var hosts = typeToNodeIds.host;
+            var leaves = typeToNodeIds.vtep;
+            if (hostLeaf.size < hosts.length) {
+                return;
+            }
+
+            // Spread the leaves with the host row so their controls never overlap.
+            SPACING_X.vtep = Math.max(MIN_VTEP_SPACING, (hosts.length * SPACING_X.host) / leaves.length);
+            relayoutTypeRow('vtep');
+
+            var startX = getSpineCenterX() - ((hosts.length - 1) * SPACING_X.host) / 2;
+            var ordered = hosts.slice().sort(function(a, b) {
+                return (leaves.indexOf(hostLeaf.get(a)) - leaves.indexOf(hostLeaf.get(b)))
+                    || (hosts.indexOf(a) - hosts.indexOf(b));
+            });
+
+            ordered.forEach(function(hostId, index) {
+                setFixedPosition(hostId, startX + (index * SPACING_X.host), LEVEL_Y.host, true, {
+                    preferHorizontal: true,
+                    liftPx: BASE_MOVE_LIFT_PX
+                });
+            });
+        }
+
         // Use deterministic coordinates and disable runtime physics to avoid jitter.
         var options = {
             physics: false,
@@ -501,6 +575,15 @@
             // Use curved vertical lines for a cleaner diagram look
             edges: { width: 2, smooth: { type: 'cubicBezier', forceDirection: 'vertical', roundness: 0.4 } }
         };
+        // /?embed shows only the graph, with labels large enough to read when small.
+        var embedded = new URLSearchParams(location.search).has('embed');
+        if (embedded) {
+            document.body.classList.add('embedded');
+            options.nodes.font.size = 44;
+            // Nodes stay in place, but the mouse can still pan and zoom the view.
+            options.interaction = { dragNodes: false, selectable: false };
+        }
+
         var network = new vis.Network(container, data, options);
 
         var nodeConfigs = new Map();
@@ -519,15 +602,129 @@
         });
 
         network.on('click', function(params) {
-            if (params.nodes.length > 0) {
+            if (params.nodes.length > 0 && !embedded) {
                 showNodeConfig(params.nodes[0]);
             }
         });
 
+        var leafControlLayer = document.getElementById('leaf-control-layer');
+        var leafControls = new Map();
+
+        function changeAddedHosts(leaf, input, sign) {
+            fetch('/hosts', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ leaf: leaf, delta: sign * Number(input.value) })
+            })
+                .then(function(response) {
+                    return response.json().then(function(body) {
+                        if (!response.ok) {
+                            mobilityStatus.textContent = leaf + ': ' + body.error;
+                        }
+                    });
+                })
+                .catch(function() {
+                    mobilityStatus.textContent = 'Visualizer server not reachable';
+                });
+        }
+
+        function addLeafControl(leaf) {
+            if (leafControls.has(leaf)) {
+                return;
+            }
+
+            var control = document.createElement('div');
+            control.className = 'leaf-control';
+
+            var input = document.createElement('input');
+            input.type = 'number';
+            input.min = 1;
+            input.max = {{ max_added_hosts }};
+            input.step = 1;
+            input.value = 1;
+            input.title = 'Hosts to add or delete on ' + leaf;
+
+            [['\u2212', -1, 'Delete hosts added to '], ['+', 1, 'Add hosts to ']].forEach(function(item) {
+                var button = document.createElement('button');
+                button.textContent = item[0];
+                button.title = item[2] + leaf;
+                button.addEventListener('click', function() {
+                    changeAddedHosts(leaf, input, item[1]);
+                });
+                control.appendChild(button);
+            });
+            control.insertBefore(input, control.lastChild);
+
+            var added = document.createElement('div');
+            added.textContent = '0 added';
+            control.appendChild(added);
+
+            leafControlLayer.appendChild(control);
+            leafControls.set(leaf, { control: control, added: added });
+        }
+
+        function placeLeafControls() {
+            leafControls.forEach(function(item, leaf) {
+                var point = getNodeDomPoint(leaf);
+                item.control.hidden = !point;
+                if (point) {
+                    item.control.style.left = (point.x + (NODE_RADIUS * network.getScale()) + 6) + 'px';
+                    item.control.style.top = point.y + 'px';
+                }
+            });
+        }
+
+        network.on('afterDrawing', placeLeafControls);
+
+        var moveButton = document.getElementById('move-hosts');
+        var mobilityStatus = document.getElementById('mobility-status');
+
+        function setMobilityStatus(enabled, text) {
+            moveButton.disabled = !enabled;
+            mobilityStatus.textContent = text;
+        }
+
+        moveButton.addEventListener('click', function() {
+            setMobilityStatus(false, 'Requesting move');
+            fetch('/move-hosts', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    robots: document.getElementById('robot-count').value,
+                    moves: document.getElementById('move-count').value,
+                    interval: document.getElementById('move-interval').value
+                })
+            })
+                .then(function(response) {
+                    return response.json().then(function(body) {
+                        if (!response.ok) {
+                            setMobilityStatus(true, body.error);
+                        }
+                    });
+                })
+                .catch(function() {
+                    setMobilityStatus(true, 'Visualizer server not reachable');
+                });
+        });
+
+        function resetTopology() {
+            nodes.clear();
+            edges.clear();
+            nodeTypeById.clear();
+            nodeConfigs.clear();
+            hostLeaf.clear();
+            typeToNodeIds = { spine: [], vtep: [], host: [] };
+            configPanel.style.display = 'none';
+            setMobilityStatus(false, 'Test starting');
+        }
+
         var socket = io.connect('http://' + document.domain + ':' + location.port);
 
         socket.on('network_event', function(msg) {
-            if (msg.action === 'ADD_NODE') {
+            if (msg.action === 'RESET') {
+                resetTopology();
+            }
+            else if (msg.action === 'ADD_NODE') {
                 if (!nodes.get(msg.id)) {
                     let color, size, x, y;
                     
@@ -569,6 +766,7 @@
                     if (msg.type === 'spine' || msg.type === 'vtep' || msg.type === 'host') {
                         registerStaticNode(msg.id, msg.type);
                     }
+                    network.fit();
                 }
             } 
             else if (msg.action === 'ADD_LINK') {
@@ -581,6 +779,11 @@
                 if (isVmLikeNode(msg.source) && msg.target.startsWith('host')) {
                     registerVmOnHost(msg.source, msg.target);
                 }
+
+                if (isLeafHostLink(msg)) {
+                    hostLeaf.set(msg.target, msg.source);
+                    relayoutHostsByLeaf();
+                }
             }
             else if (msg.action === 'DEL_LINK') {
                 let edgeId = msg.source + '-' + msg.target;
@@ -590,6 +793,27 @@
                     unregisterVmFromHost(msg.source, msg.target);
                 }
             }
+            else if (msg.action === 'DEL_NODE') {
+                // A running animation would put the node back on its next frame.
+                cancelAnimationFrame(vmAnimations.get(msg.id));
+                vmAnimations.delete(msg.id);
+                edges.remove(network.getConnectedEdges(msg.id));
+                nodes.remove(msg.id);
+                nodeTypeById.delete(msg.id);
+                nodeConfigs.delete(msg.id);
+                hostLeaf.delete(msg.id);
+                typeToNodeIds.host = typeToNodeIds.host.filter(function(id) { return id !== msg.id; });
+                relayoutHostsByLeaf();
+            }
+            else if (msg.action === 'HOST_COUNTS') {
+                // Only the leaves listed here can take added hosts.
+                Object.keys(msg.counts).forEach(function(leaf) {
+                    if (!embedded) {
+                        addLeafControl(leaf);
+                        leafControls.get(leaf).added.textContent = msg.counts[leaf] + ' added';
+                    }
+                });
+            }
             else if (msg.action === 'PACKET_FLOW') {
                 animatePacketFlow(msg.packet_type, msg.source, msg.target, msg.vm);
             }
@@ -598,6 +822,13 @@
                 if (configPanel.style.display === 'flex' && configTitle.textContent === msg.id) {
                     showNodeConfig(msg.id);
                 }
+            }
+            else if (msg.action === 'MOBILITY_STATUS') {
+                // Grey while a test runs; an empty detail keeps the last summary on screen.
+                setMobilityStatus(
+                    ['ready', 'done', 'failed', 'ended'].includes(msg.state),
+                    msg.detail || mobilityStatus.textContent
+                );
             }
         });
     </script>

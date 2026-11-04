@@ -24,11 +24,23 @@ The underlay runs eBGP-unnumbered between each leaf and both spines. EVPN is
 carried over the same sessions with explicit route-targets so that routes
 import correctly across the different leaf ASNs.
 
-This test only validates that the fabric comes up:
+This test validates that the fabric comes up:
   * every FRR process starts,
   * the eBGP underlay sessions reach Established,
   * the L2VPN EVPN sessions reach Established, and
   * every leaf has learned its L2VNI and the L3VNI (500).
+
+It then moves the L2VNI 1000 hosts to randomly selected different leaves. leaf5 is not part of the ring because it serves a different
+L2VNI and subnet.
+
+The visualizer can add hosts to leaf1..leaf4. The test starts with the hosts set
+on the page, then adds or deletes hosts while it serves move requests. Added
+hosts join every check above and move with the other hosts.
+
+The visualizer's button can also drive the moves, choosing how many moves to
+make and the interval between them. It starts this test with
+MOBILITY_RUN_ONCE set, which makes the test run that one request and finish. Set
+MOBILITY_HOLD_SECONDS by hand to keep the topology up for several requests.
 """
 
 import json
@@ -44,12 +56,15 @@ import pytest
 # Save the Current Working Directory to find configuration files.
 CWD = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(CWD, "../"))
+sys.path.append(CWD)
 
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
 from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
+from host_allocation import host_identity, initial_hosts
+from move_hosts import delete_host, in_parallel, move_hosts_to_random_leaf, select_hosts
 
 pytestmark = [pytest.mark.bgpd, pytest.mark.evpn]
 
@@ -68,10 +83,7 @@ LEAVES = {
         "l2vni": 1000,
         "l2br": "br1000",
         "svi": "45.0.0.1/24",
-        "hosts": {
-            "host11": ("45.0.0.11/24", "00:00:00:00:00:11"),
-            "host12": ("45.0.0.12/24", "00:00:00:00:00:12"),
-        },
+        "hosts": initial_hosts("leaf1"),
         "gw": "45.0.0.1",
     },
     "leaf2": {
@@ -79,10 +91,7 @@ LEAVES = {
         "l2vni": 1000,
         "l2br": "br1000",
         "svi": "45.0.0.1/24",
-        "hosts": {
-            "host21": ("45.0.0.21/24", "00:00:00:00:00:21"),
-            "host22": ("45.0.0.22/24", "00:00:00:00:00:22"),
-        },
+        "hosts": initial_hosts("leaf2"),
         "gw": "45.0.0.1",
     },
     "leaf3": {
@@ -90,10 +99,7 @@ LEAVES = {
         "l2vni": 1000,
         "l2br": "br1000",
         "svi": "45.0.0.1/24",
-        "hosts": {
-            "host31": ("45.0.0.31/24", "00:00:00:00:00:31"),
-            "host32": ("45.0.0.32/24", "00:00:00:00:00:32"),
-        },
+        "hosts": initial_hosts("leaf3"),
         "gw": "45.0.0.1",
     },
     "leaf4": {
@@ -101,10 +107,7 @@ LEAVES = {
         "l2vni": 1000,
         "l2br": "br1000",
         "svi": "45.0.0.1/24",
-        "hosts": {
-            "host41": ("45.0.0.41/24", "00:00:00:00:00:41"),
-            "host42": ("45.0.0.42/24", "00:00:00:00:00:42"),
-        },
+        "hosts": initial_hosts("leaf4"),
         "gw": "45.0.0.1",
     },
     "leaf5": {
@@ -118,6 +121,14 @@ LEAVES = {
         "gw": "20.0.0.1",
     },
 }
+
+# Host name -> MAC, and how many hosts each leaf has before any are added.
+HOST_MACS = {
+    host: addresses[1]
+    for spec in LEAVES.values()
+    for host, addresses in spec["hosts"].items()
+}
+BUILT_IN_HOSTS = {leaf: len(spec["hosts"]) for leaf, spec in LEAVES.items()}
 
 L3VNI = 500
 L3BR = "br500"
@@ -133,6 +144,13 @@ ROUTE_SAMPLE_INTERVAL = max(
 )
 _sampler_stop = threading.Event()
 
+MOBILE_L2VNI = 1000
+MOBILE_L2BR = "br1000"
+MOBILE_GW = "45.0.0.1"
+CONTROLLER_IP = "20.0.0.51"
+MOBILITY_HOLD_SECONDS = float(os.environ.get("MOBILITY_HOLD_SECONDS", "0"))
+MOBILITY_RUN_ONCE = os.environ.get("MOBILITY_RUN_ONCE", "false").lower() == "true"
+
 
 def _viz_post(event):
     "Best-effort POST of one event to the visualizer; return False if unreachable."
@@ -146,6 +164,46 @@ def _viz_post(event):
         return True
     except (urllib.error.URLError, OSError):
         return False
+
+
+def _viz_take_move_request():
+    "Return the move request queued by the visualizer's button, or None."
+    try:
+        with urllib.request.urlopen(
+            VISUALIZER_URL + "/mobility/next", timeout=1
+        ) as response:
+            return json.load(response)["move"]
+    except (urllib.error.URLError, OSError, ValueError, KeyError):
+        return None
+
+
+def _viz_added_host_counts():
+    "Return how many added hosts the page wants on each leaf."
+    try:
+        with urllib.request.urlopen(VISUALIZER_URL + "/hosts", timeout=1) as response:
+            return json.load(response)["counts"]
+    except (urllib.error.URLError, OSError, ValueError, KeyError):
+        return {}
+
+
+def _viz_mobility_status(state, detail):
+    "Tell the visualizer page what the move button is doing."
+    _viz_post({"action": "MOBILITY_STATUS", "state": state, "detail": detail})
+
+
+def _viz_publish_moves(moves):
+    "Redraw moved hosts: drop every old link before adding any new one."
+    for host, (old_leaf, _) in moves.items():
+        _viz_post({"action": "DEL_LINK", "source": old_leaf, "target": host})
+    for host, (_, new_leaf) in moves.items():
+        _viz_post({"action": "ADD_LINK", "source": new_leaf, "target": host})
+
+
+def _viz_publish_added_host(tgen, leaf, host):
+    "Draw a host added to the running topology."
+    _viz_post({"action": "ADD_NODE", "id": host, "type": "host"})
+    _viz_post({"action": "ADD_LINK", "source": leaf, "target": host})
+    _viz_publish_host_config(tgen, host)
 
 
 def _viz_publish_topology():
@@ -170,6 +228,17 @@ def _viz_publish_topology():
     return True
 
 
+def _viz_publish_host_config(tgen, host):
+    "Send one host's addresses and routes for the visualizer's click panel."
+    _viz_post(
+        {
+            "action": "NODE_CONFIG",
+            "id": host,
+            "config": tgen.net[host].cmd("ip -br addr; ip -br link; ip route"),
+        }
+    )
+
+
 def _viz_publish_configs(tgen):
     "Send each node's configuration so the visualizer can show it on click."
     for rname, router in tgen.routers().items():
@@ -180,16 +249,9 @@ def _viz_publish_configs(tgen):
                 "config": router.vtysh_cmd("show running-config"),
             }
         )
-    host_cmd = "ip -br addr; ip -br link; ip route"
     for spec in LEAVES.values():
         for host in spec["hosts"]:
-            _viz_post(
-                {
-                    "action": "NODE_CONFIG",
-                    "id": host,
-                    "config": tgen.net[host].cmd(host_cmd),
-                }
-            )
+            _viz_publish_host_config(tgen, host)
 
 
 def _leaf_route_counts(router):
@@ -236,6 +298,18 @@ def _route_sampler(tgen):
         )
 
 
+def _cable_host(tgen, leaf, host):
+    "Create a host and connect it to an access port on its leaf."
+    ip = LEAVES[leaf]["hosts"][host][0]
+    tgen.add_host(host, ip, "via {}".format(LEAVES[leaf]["gw"]))
+    tgen.add_link(
+        tgen.gears[host],
+        tgen.gears[leaf],
+        "eth0",
+        "eth-{}".format(host),
+    )
+
+
 def build_topo(tgen):
     "Build the Capstone EVPN fabric."
 
@@ -259,14 +333,7 @@ def build_topo(tgen):
     # Hosts hang off their leaf access ports.
     for leaf, spec in LEAVES.items():
         for host in spec["hosts"]:
-            ip = spec["hosts"][host][0]
-            tgen.add_host(host, ip, "via {}".format(spec["gw"]))
-            tgen.add_link(
-                tgen.gears[host],
-                tgen.gears[leaf],
-                "eth0",
-                "eth-{}".format(host),
-            )
+            _cable_host(tgen, leaf, host)
 
 
 def _setup_leaf_dataplane(tgen, leaf, spec):
@@ -315,8 +382,27 @@ ip link set vni{l2vni} up
         )
 
 
+def _plan_added_host(leaf):
+    """Allocate the next unique slot in the leaf's reserved address range."""
+    spec = LEAVES[leaf]
+    number = len(spec["hosts"]) + 1
+    host, ip, mac = host_identity(leaf, number)
+    spec["hosts"][host] = (ip, mac)
+    HOST_MACS[host] = mac
+    return host
+
+
+def _added_hosts(leaf):
+    "Return the hosts added to a leaf, oldest first."
+    return list(LEAVES[leaf]["hosts"])[BUILT_IN_HOSTS[leaf] :]
+
+
 def setup_module(mod):
     "Sets up the pytest environment"
+    for leaf, count in _viz_added_host_counts().items():
+        for _ in range(count):
+            _plan_added_host(leaf)
+
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
 
@@ -341,6 +427,7 @@ def setup_module(mod):
 
     if _viz_publish_topology():
         _viz_publish_configs(tgen)
+        _viz_mobility_status("running", "Test starting")
 
     if ENABLE_LIVE_ROUTE_GRAPH:
         _sampler_stop.clear()
@@ -626,6 +713,269 @@ def test_evpn_type2_routes_imported():
             wait=1,
         )
         assert result is None, result
+
+
+def _mobile_leaves():
+    "Return the leaves that share the mobile hosts' L2VNI, in ring order."
+    return [
+        leaf for leaf, spec in LEAVES.items() if spec["l2vni"] == MOBILE_L2VNI
+    ]
+
+
+def _hosts_converged(tgen, placement):
+    "Return None once every leaf points each host at its new leaf, else a message."
+    for leaf in _mobile_leaves():
+        output = tgen.gears[leaf].vtysh_cmd(
+            "show evpn mac vni {} json".format(MOBILE_L2VNI), isjson=True
+        )
+        macs = output.get("macs", output)
+        for host, home in placement.items():
+            mac = HOST_MACS[host]
+            entry = macs.get(mac, {})
+            if leaf == home:
+                if entry.get("type") != "local":
+                    return "{} has not learned {} ({}) as local: {}".format(
+                        leaf, host, mac, entry
+                    )
+            elif entry.get("remoteVtep") != LEAVES[home]["lo"]:
+                return "{} does not point {} ({}) at {}: {}".format(
+                    leaf, host, mac, home, entry
+                )
+    return None
+
+
+def _hosts_reaching_controller(tgen, hosts):
+    "Return None once every host can ping the Controller, else a message."
+    unreachable = []
+
+    def _ping(host):
+        output = tgen.net[host].cmd("ping -c 1 -W 1 {}".format(CONTROLLER_IP))
+        if " 0% packet loss" not in output:
+            unreachable.append(host)
+
+    in_parallel(_ping, hosts)
+    if unreachable:
+        return "{} cannot reach {}".format(sorted(unreachable), CONTROLLER_IP)
+    return None
+
+
+def _hosts_deleted(tgen, deleted):
+    "Return None once no leaf or tenant VRF still has a deleted host, else a message."
+    for leaf, spec in LEAVES.items():
+        router = tgen.gears[leaf]
+        output = router.vtysh_cmd(
+            "show evpn mac vni {} json".format(spec["l2vni"]), isjson=True
+        )
+        macs = output.get("macs", output)
+        routes = router.vtysh_cmd(
+            "show ip route vrf {} json".format(TENANT_VRF), isjson=True
+        )
+        for host, (ip, mac) in deleted.items():
+            if mac in macs:
+                return "{} still has {} ({}): {}".format(leaf, host, mac, macs[mac])
+            if "{}/32".format(ip.split("/")[0]) in routes:
+                return "{} still routes to {} ({})".format(leaf, host, ip)
+    return None
+
+
+def _add_hosts(tgen, placement, leaf, count):
+    "Add count hosts to a leaf's running dataplane and return their names."
+    spec = LEAVES[leaf]
+    hosts = [_plan_added_host(leaf) for _ in range(count)]
+    for host in hosts:
+        _cable_host(tgen, leaf, host)
+    tgen.net.configure_hosts()
+
+    for host in hosts:
+        # The MAC comes first, or the bridge could learn the temporary one.
+        tgen.net[host].cmd_raises(
+            "ip link set dev eth0 address {}".format(spec["hosts"][host][1])
+        )
+        tgen.net[leaf].cmd_raises(
+            "ip link set eth-{host} master {l2br}; "
+            "ip link set eth-{host} up".format(host=host, l2br=spec["l2br"])
+        )
+        placement[host] = leaf
+    return hosts
+
+
+def _delete_hosts(tgen, placement, leaf, count):
+    "Delete a leaf's newest added hosts and return host -> (ip, mac)."
+    deleted = {}
+    for host in reversed(_added_hosts(leaf)[-count:]):
+        deleted[host] = LEAVES[leaf]["hosts"].pop(host)
+        delete_host(tgen, host, leaf, placement.pop(host))
+        _viz_post({"action": "DEL_NODE", "id": host})
+    return deleted
+
+
+def _sync_added_hosts(tgen, placement):
+    """Add or delete hosts to match the page; return True if anything changed.
+
+    A host is deleted by the leaf it was added on, wherever moves have taken it.
+    """
+    changes = {
+        leaf: count - len(_added_hosts(leaf))
+        for leaf, count in _viz_added_host_counts().items()
+    }
+    if not any(changes.values()):
+        return False
+
+    _viz_mobility_status("running", "Updating hosts")
+    added, deleted = [], {}
+    for leaf, change in changes.items():
+        if change > 0:
+            added += [(leaf, h) for h in _add_hosts(tgen, placement, leaf, change)]
+        elif change < 0:
+            deleted.update(_delete_hosts(tgen, placement, leaf, -change))
+
+    in_parallel(
+        lambda item: tgen.net[item[1]].cmd(
+            "ping -c 2 -W 1 {}".format(LEAVES[item[0]]["gw"])
+        ),
+        added,
+    )
+    for leaf, host in added:
+        _viz_publish_added_host(tgen, leaf, host)
+
+    _, result = topotest.run_and_expect(
+        lambda: _hosts_deleted(tgen, deleted), None, count=120, wait=0.25
+    )
+    assert result is None, result
+
+    _, result = topotest.run_and_expect(
+        lambda: _hosts_converged(tgen, placement), None, count=120, wait=0.25
+    )
+    assert result is None, result
+
+    _, result = topotest.run_and_expect(
+        lambda: _hosts_reaching_controller(tgen, placement), None, count=30, wait=1
+    )
+    assert result is None, result
+    logger.info("Added %d hosts, deleted %d", len(added), len(deleted))
+    return True
+
+
+def _run_move(tgen, placement, hosts):
+    "Move selected hosts to random leaves and return the seconds EVPN took to converge."
+    started = time.monotonic()
+    moves = move_hosts_to_random_leaf(
+        tgen, placement, hosts, _mobile_leaves(), MOBILE_L2BR, MOBILE_GW
+    )
+    logger.info("Random host moves: %s", moves)
+    _viz_publish_moves(moves)
+
+    _, result = topotest.run_and_expect(
+        lambda: _hosts_converged(tgen, placement), None, count=120, wait=0.25
+    )
+    assert result is None, result
+    converged = time.monotonic() - started
+
+    _, result = topotest.run_and_expect(
+        lambda: _hosts_reaching_controller(tgen, placement), None, count=30, wait=1
+    )
+    assert result is None, result
+    logger.info("Moved %d hosts in %.2fs", len(moves), converged)
+    return converged
+
+
+def _run_move_request(tgen, placement, request, deadline):
+    """Run the moves in a button request and return a summary for the page.
+
+    The interval runs from the end of one move, once EVPN has converged and the
+    hosts reach the Controller, to the start of the next. Moves stop early if the
+    hold expires.
+    """
+    total = request["moves"]
+    interval = request["interval"]
+    slowest = 0.0
+    hosts = select_hosts(placement, request["robots"])
+    logger.info("Selected %d robots for this request: %s", len(hosts), sorted(hosts))
+
+    for number in range(1, total + 1):
+        if number > 1:
+            _viz_mobility_status(
+                "running", "Waiting {:g}s before move {}".format(interval, number)
+            )
+            time.sleep(min(interval, max(0, deadline - time.monotonic())))
+        if time.monotonic() >= deadline:
+            return "Hold ended after {} of {} moves".format(number - 1, total)
+
+        # Keep the cohort fixed; apply pending host changes between requests.
+        _viz_mobility_status(
+            "running", "Move {} of {} ({} robots)".format(number, total, len(hosts))
+        )
+        slowest = max(slowest, _run_move(tgen, placement, hosts))
+
+    return "Finished {} moves of {} hosts, slowest converged in {:.2f}s".format(
+        total, len(hosts), slowest
+    )
+
+
+def _serve_move_requests(tgen, placement):
+    "Run each button request until the hold expires; return any failures."
+    failures = []
+    handled_request = False
+    deadline = time.monotonic() + MOBILITY_HOLD_SECONDS
+    logger.info("Holding topology for %.0fs for host moves", MOBILITY_HOLD_SECONDS)
+    if not MOBILITY_RUN_ONCE:
+        _viz_mobility_status("ready", "Ready to move hosts")
+
+    while time.monotonic() < deadline:
+        request = None
+        try:
+            changed = _sync_added_hosts(tgen, placement)
+            request = _viz_take_move_request()
+            if request:
+                handled_request = True
+                summary = _run_move_request(tgen, placement, request, deadline)
+        except Exception as error:  # pylint: disable=broad-except
+            # Keep the topology up so the failure can be inspected.
+            failures.append(str(error))
+            _viz_mobility_status("failed", str(error))
+        else:
+            if request:
+                # A run-once test still has to tear down before the next can start.
+                state = "finishing" if MOBILITY_RUN_ONCE else "done"
+                _viz_mobility_status(state, summary)
+            elif changed:
+                _viz_mobility_status("done", "Hosts updated")
+        if request and MOBILITY_RUN_ONCE:
+            break
+        time.sleep(0.5)
+
+    return failures, handled_request
+
+
+def test_host_mobility():
+    """Verify all L2VNI 1000 hosts can move to random leaves concurrently.
+
+    Each leaf must learn its new hosts as local, the other leaves must point at
+    the new VTEP through RT-2, and every host must still reach the Controller
+    over the L3VNI. Button presses are served first so the page starts from the
+    topology in the diagram.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    placement = {
+        host: leaf for leaf in _mobile_leaves() for host in LEAVES[leaf]["hosts"]
+    }
+
+    try:
+        failures = []
+        handled_request = False
+        if MOBILITY_HOLD_SECONDS > 0:
+            failures, handled_request = _serve_move_requests(tgen, placement)
+        assert not failures, failures
+
+        if not MOBILITY_RUN_ONCE and not handled_request:
+            _viz_mobility_status("running", "Moving all hosts to random destination leaves")
+            _run_move(tgen, placement, sorted(placement))
+    finally:
+        if not MOBILITY_RUN_ONCE:
+            _viz_mobility_status("ended", "Test finished")
 
 
 if __name__ == "__main__":

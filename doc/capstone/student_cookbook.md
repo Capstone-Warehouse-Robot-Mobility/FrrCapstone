@@ -550,9 +550,9 @@ The route chart plots BGP EVPN route counts per leaf while the test runs. Every 
 | All EVPN routes | `show bgp l2vpn evpn route json` | `numPrefix` |
 | Prefixes received | `show bgp l2vpn evpn summary json` | Sum of `pfxRcd` over all peers |
 
-Use the buttons above the chart to switch metrics. The chart draws one line per leaf plus a dashed `total` line. The boxes below the chart show the latest fabric-wide total for each metric.
+Use the buttons above the chart to switch metrics. The chart draws one line per leaf plus a dashed `total` line. The boxes below the chart show the latest fabric-wide total for each metric. A small live view of the topology appears beside the chart, or above it on narrower screens. Scroll over it to zoom and drag it to move around the graph.
 
-During host mobility, watch the RT-2 metric. When a host moves, the old leaf withdraws its MAC/IP route and the new leaf advertises it, so each leaf's line shows how it converges.
+During host mobility, watch the RT-2 metric. When a host moves, the old leaf withdraws its MAC/IP route and the new leaf advertises it, so each leaf's line shows how it converges. Section 13.1 explains how to trigger a move.
 
 Start the visualizer server first:
 
@@ -581,12 +581,81 @@ Optional settings:
 | `ENABLE_LIVE_ROUTE_GRAPH=true\|false` | Enable or disable route sampling; default is `true` |
 | `ROUTE_SAMPLE_INTERVAL_SECONDS=<float>` | Sampling interval; default is `1.0`, minimum is `0.5` |
 | `VISUALIZER_URL=<url>` | Visualizer server address; default is `http://127.0.0.1:5000` |
+| `MOBILITY_HOLD_SECONDS=<float>` | How long a test started by hand keeps the topology up for the move button; default is `0` |
 
 Example:
 
 ```bash
 ROUTE_SAMPLE_INTERVAL_SECONDS=0.5 sudo -E pytest -s bgp_evpn_capstone/test_evpn_capstone.py
 ```
+
+### 13.1 Move Selected Hosts To Random Leaves
+
+`move_hosts.py` moves selected hosts concurrently. Each host chooses a random
+destination from `leaf1` through `leaf4`, excluding its current leaf. Multiple
+hosts may choose the same destination. Each keeps its MAC and IP address.
+`leaf5` and the Controller do not take part because they use a different L2VNI
+and subnet.
+
+Without browser requests, the test makes one move of all mobile hosts. Each move checks that:
+
+- Each new leaf learns its hosts as local.
+- The other leaves in the ring point those hosts at the new VTEP.
+- Every host can still ping the Controller.
+
+To run moves from the browser, start the visualizer server, open `http://localhost:5000`, and open `http://localhost:5000/route-chart` in a second tab. You do not need to start the test yourself.
+
+Set these values before clicking the button:
+
+| Input | Meaning |
+| --- | --- |
+| Robots (N) | Exactly how many existing mobile hosts to move. The default is 8; use 1, 2, 4, 8, etc. Add hosts first for larger values |
+| Moves | How many random inter-leaf moves each selected robot makes, from 1 to 1000 |
+| Interval (s) | Time from the end of one move to the start of the next, from 0 to 3600 seconds. A move ends when EVPN has converged and every host can reach the Controller |
+
+The status shows each move as it runs, then a summary with the slowest convergence time. This time starts when a move starts and includes about 1 second of host pings, so treat it as an upper limit.
+
+The server rejects N greater than the configured mobile population. The test
+selects N distinct hosts randomly once per request and keeps that group fixed
+for all its moves. Unselected hosts stay in place. Selection and destinations
+are logged in the test output. Four moves do not necessarily return a robot to
+its starting leaf. A manually started test makes one automatic move of all mobile hosts only
+if no browser movement request was handled.
+
+Click **BBM** (break-before-make) to start a run. The server starts the test, which takes about 40 seconds to bring up the fabric, then runs your moves and shuts down. The button stays grey for the whole run and turns blue again when the test has exited, ready for a new run. Each run starts with the hosts back on their original leaves. The test output is in `/tmp/visualizer_test.log`.
+
+To make several sets of moves on one running topology, start the test yourself with `MOBILITY_HOLD_SECONDS`:
+
+```bash
+cd ~/frr/tests/topotests
+MOBILITY_HOLD_SECONDS=600 sudo -E pytest -s bgp_evpn_capstone/test_evpn_capstone.py
+```
+
+The button then queues moves on that test and stays available between them. Moves stop early if the hold runs out.
+
+### 13.2 Add And Delete Hosts
+
+The controls next to `leaf1` to `leaf4` add hosts to the fabric. `leaf5` has no control because it uses a different L2VNI and subnet. Type a number and click **+** to add that many hosts, or click **-** to delete that many. Each leaf can have up to 14 added hosts on top of its own 2 (16 per leaf, 64 mobile hosts total), and the two built-in hosts cannot be deleted.
+
+| When you click | What happens |
+| --- | --- |
+| No test is running | The count is saved and the next test starts with those hosts |
+| A test is running | The hosts are added or deleted between movement requests, after the selected group finishes its moves |
+
+Added hosts continue the leaf's numbering, so the first host added to `leaf1` is `host13` with address `45.0.0.13` and MAC `02:00:00:00:00:0d`. They behave like the other hosts: every check in the test covers them, and they move with the rest. After adding hosts, the test checks that the fabric learns them and that they can reach the Controller. After deleting hosts, it checks that no leaf still has their MAC or /32 route.
+
+A host belongs to the leaf it was added on. Clicking **-** on `leaf1` deletes the newest `leaf1` host even if moves have carried it to another leaf, and each new test starts it back on `leaf1`.
+
+The reserved starting-address ranges are `45.0.0.11`–`45.0.0.26` for leaf1,
+`45.0.0.27`–`45.0.0.42` for leaf2, `45.0.0.43`–`45.0.0.58` for leaf3,
+and `45.0.0.59`–`45.0.0.74` for leaf4. All remain in the shared `/24` with
+gateway `45.0.0.1`. Robots keep their addresses and MACs when moving.
+To populate 16 robots per leaf, add 14 on each leaf before starting the test,
+then set Robots (N) to 64 to move them all. The default population remains 8.
+
+The counts stay until you change them or restart the visualizer server.
+
+If you change `visualizer_server.py` or the page templates, restart the visualizer server to pick up the change.
 
 ## 14. Troubleshooting
 
