@@ -12,6 +12,8 @@ All Capstone materials live under [`doc/capstone/`](.) in this branch:
 | --- | --- |
 | `doc/capstone/README.md` | This overview (start here) |
 | `doc/capstone/student_cookbook.md` | Full build / topotest / lab workflow (macOS + Ubuntu) |
+| [MAC, FDB, and DAD monitoring design](mac_fdb_dad_monitoring_design.md) | Proposed collection, UI, and overhead validation for EVPN mobility monitoring |
+| [Monitor validation and graph guide](monitor_validation.md) | Test results, the corrected return detector, and how to interpret observations |
 | `tests/topotests/bgp_evpn_capstone/` | The Capstone EVPN topotest and its topology |
 | `tests/topotests/bgp_evpn_capstone/project_topology.pdf` | Fabric diagram for the lab |
 
