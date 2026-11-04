@@ -550,7 +550,7 @@ The route chart plots BGP EVPN route counts per leaf while the test runs. Every 
 | All EVPN routes | `show bgp l2vpn evpn route json` | `numPrefix` |
 | Prefixes received | `show bgp l2vpn evpn summary json` | Sum of `pfxRcd` over all peers |
 
-Use the buttons above the chart to switch metrics. The chart draws one line per leaf plus a dashed `total` line. The boxes below the chart show the latest fabric-wide total for each metric. A small live view of the topology appears beside the chart, or above it on narrower screens.
+Use the buttons above the chart to switch metrics. The chart draws one line per leaf plus a dashed `total` line. The boxes below the chart show the latest fabric-wide total for each metric. A small live view of the topology appears beside the chart, or above it on narrower screens. Scroll over it to zoom and drag it to move around the graph.
 
 The **Container Health** panel updates every 2 seconds:
 
@@ -622,7 +622,7 @@ Set these values before clicking the button:
 
 | Input | Meaning |
 | --- | --- |
-| Moves | How many moves to make, from 1 to 1000. All 8 hosts move one more leaf each time |
+| Moves | How many moves to make, from 1 to 1000. All hosts on `leaf1` to `leaf4` move one more leaf each time |
 | Interval (s) | Time from the end of one move to the start of the next, from 0 to 3600 seconds. A move ends when EVPN has converged and every host can reach the Controller |
 
 The status shows each move as it runs, then a summary with the slowest convergence time. This time starts when a move starts and includes about 1 second of host pings, so treat it as an upper limit.
@@ -639,6 +639,21 @@ MOBILITY_HOLD_SECONDS=600 sudo -E pytest -s bgp_evpn_capstone/test_evpn_capstone
 ```
 
 The button then queues moves on that test and stays available between them. Moves stop early if the hold runs out.
+
+### 13.2 Add And Delete Hosts
+
+The controls next to `leaf1` to `leaf4` add hosts to the fabric. `leaf5` has no control because it uses a different L2VNI and subnet. Type a number and click **+** to add that many hosts, or click **-** to delete that many. Each leaf can have up to 8 added hosts on top of its own 2, and the two built-in hosts cannot be deleted.
+
+| When you click | What happens |
+| --- | --- |
+| No test is running | The count is saved and the next test starts with those hosts |
+| A test is running | The hosts are added or deleted as soon as the test is between moves |
+
+Added hosts continue the leaf's numbering, so the first host added to `leaf1` is `host13` with address `45.0.0.13` and MAC `00:00:00:00:00:13`. They behave like the other hosts: every check in the test covers them, and they move with the rest. After adding hosts, the test checks that the fabric learns them and that they can reach the Controller. After deleting hosts, it checks that no leaf still has their MAC or /32 route.
+
+A host belongs to the leaf it was added on. Clicking **-** on `leaf1` deletes the newest `leaf1` host even if moves have carried it to another leaf, and each new test starts it back on `leaf1`.
+
+The counts stay until you change them or restart the visualizer server.
 
 If you change `visualizer_server.py` or the page templates, restart the visualizer server to pick up the change.
 
