@@ -78,11 +78,8 @@ class Capture:
     def start(self):
         for observer in self.observers:
             node = self.tgen.net[observer]
-            proc = node.popen(['ip', '-j', 'address', 'show'], stdout=subprocess.PIPE, text=True)
-            addresses = json.loads(proc.communicate(timeout=5)[0])
             interfaces = list(self.peers[observer])
-            local = [a['local'] for i in addresses if i['ifname'] in interfaces for a in i.get('addr_info', [])]
-            self.points[observer] = dict(interfaces=interfaces, addresses=local)
+            self.points[observer] = capture_point(node, interfaces)
             command = ['dumpcap', '-q', '-s', '0', '-B', '8', '-a', 'filesize:262144']
             for interface in interfaces:
                 command += ['-i', interface, '-f', 'tcp port 179']
@@ -117,30 +114,52 @@ class Capture:
         return errors
 
 
-def decode_capture(path, observer, point):
-    fields = ['frame.time_epoch', 'frame.interface_name', 'frame.interface_id', 'ip.src',
-              'ipv6.src', 'ip.dst', 'ipv6.dst', 'tcp.srcport', 'tcp.dstport',
-              'tcp.seq_raw', 'tcp.flags.syn', 'tcp.payload']
-    command = ['tshark', '-n', '-r', str(path), '-Y', 'tcp', '-T', 'fields']
-    for field in fields:
+TSHARK_FIELDS = ['frame.time_epoch', 'frame.interface_name', 'frame.interface_id', 'ip.src',
+                 'ipv6.src', 'ip.dst', 'ipv6.dst', 'tcp.srcport', 'tcp.dstport',
+                 'tcp.seq_raw', 'tcp.flags.syn', 'tcp.payload']
+
+
+def tshark_command(source, live=False):
+    """tshark arguments printing TSHARK_FIELDS for a saved file or a live interface."""
+    command = ['tshark', '-n', '-l', '-i', source, '-f', 'tcp port 179'] if live else \
+              ['tshark', '-n', '-r', str(source), '-Y', 'tcp']
+    command += ['-T', 'fields']
+    for field in TSHARK_FIELDS:
         command += ['-e', field]
+    return command
+
+
+def rt2_from_lines(lines, observer, point, streams):
+    """Yield RT-2 records from tshark field lines; streams keeps TCP state between calls."""
+    for line in lines:
+        row = dict(zip(TSHARK_FIELDS, line.rstrip('\n').split('\t')))
+        if not row.get('tcp.seq_raw'):
+            continue
+        src = row['ip.src'] or row['ipv6.src']
+        dst = row['ip.dst'] or row['ipv6.dst']
+        interface = row['frame.interface_name'] or point['interfaces'][int(row['frame.interface_id'])]
+        key = (interface, src, dst, row['tcp.srcport'], row['tcp.dstport'])
+        stream = streams.setdefault(key, TcpBgpStream())
+        payload = bytes.fromhex(row.get('tcp.payload', '').replace(':', ''))
+        for message in stream.feed(int(row['tcp.seq_raw']), payload, row['tcp.flags.syn'] == '1'):
+            for route in decode_update(message):
+                yield dict(kind='rt2', source='capture', observer=observer,
+                    interface=interface, direction='tx' if src in point['addresses'] else 'rx',
+                    source_timestamp=float(row['frame.time_epoch']), **route)
+
+
+def capture_point(node, interfaces):
+    """Return the interfaces and their local addresses, used to tell tx from rx."""
+    proc = node.popen(['ip', '-j', 'address', 'show'], stdout=subprocess.PIPE, text=True)
+    addresses = json.loads(proc.communicate(timeout=5)[0])
+    local = [a['local'] for i in addresses if i['ifname'] in interfaces for a in i.get('addr_info', [])]
+    return dict(interfaces=list(interfaces), addresses=local)
+
+
+def decode_capture(path, observer, point):
     streams, records = {}, []
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
-        for line in process.stdout:
-            row = dict(zip(fields, line.rstrip('\n').split('\t')))
-            if not row.get('tcp.seq_raw'):
-                continue
-            src = row['ip.src'] or row['ipv6.src']
-            dst = row['ip.dst'] or row['ipv6.dst']
-            interface = row['frame.interface_name'] or point['interfaces'][int(row['frame.interface_id'])]
-            key = (interface, src, dst, row['tcp.srcport'], row['tcp.dstport'])
-            stream = streams.setdefault(key, TcpBgpStream())
-            payload = bytes.fromhex(row.get('tcp.payload', '').replace(':', ''))
-            for message in stream.feed(int(row['tcp.seq_raw']), payload, row['tcp.flags.syn'] == '1'):
-                for route in decode_update(message):
-                    records.append(dict(kind='rt2', source='capture', observer=observer,
-                        interface=interface, direction='tx' if src in point['addresses'] else 'rx',
-                        source_timestamp=float(row['frame.time_epoch']), **route))
+    with subprocess.Popen(tshark_command(path), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+        records.extend(rt2_from_lines(process.stdout, observer, point, streams))
         error = process.stderr.read()
         if process.wait():
             raise RuntimeError('tshark: ' + error)

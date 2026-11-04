@@ -38,7 +38,8 @@ on the page, then adds or deletes hosts while it serves move requests. Added
 hosts join every check above and move with the other hosts.
 
 The visualizer's button can also drive the moves, choosing how many moves to
-make and the interval between them. It starts this test with
+make and the interval between the start of each move (moves do not wait for
+EVPN to converge; convergence is checked after the last move). It starts this test with
 MOBILITY_RUN_ONCE set, which makes the test run that one request and finish. Set
 MOBILITY_HOLD_SECONDS by hand to keep the topology up for several requests.
 """
@@ -72,6 +73,7 @@ from evpn_monitor import EvpnMonitor
 from experiment import Experiment, run_schedule
 from benchmark_topology import leaves_for, router_config
 from bgp_capture import Capture, analyze_captures
+from rt2_counter import Rt2Counter
 
 EXPERIMENT = Experiment.parse(json.loads(os.environ['CAPSTONE_EXPERIMENT'])) if os.environ.get('CAPSTONE_EXPERIMENT') else None
 
@@ -149,12 +151,14 @@ TENANT_VRF = "VRF500"
 VISUALIZER_URL = os.environ.get("VISUALIZER_URL", "http://127.0.0.1:5000")
 
 ENABLE_LIVE_ROUTE_GRAPH = (
-    os.environ.get("ENABLE_LIVE_ROUTE_GRAPH", "false").lower() == "true" and not EXPERIMENT
+    os.environ.get("ENABLE_LIVE_ROUTE_GRAPH", "true").lower() == "true" and not EXPERIMENT
 )
 ROUTE_SAMPLE_INTERVAL = max(
     0.5, float(os.environ.get("ROUTE_SAMPLE_INTERVAL_SECONDS", "1.0"))
 )
 _sampler_stop = threading.Event()
+_rt2_counter = None
+_graph_started = None  # time 0 on the route chart's x axis
 _monitor = None
 
 MOBILE_L2VNI = 1000
@@ -284,13 +288,94 @@ def _leaf_route_counts(router):
     }
 
 
+def _leaf_dad_entries(router):
+    """Return {(kind, address): entry} for what zebra flags as duplicate on the mobile L2VNI.
+
+    kind is "mac" or "ip". zebra prints "{}" when nothing is flagged.
+    """
+    macs = router.vtysh_cmd(
+        "show evpn mac vni {} duplicate json".format(MOBILE_L2VNI), isjson=True
+    )
+    ips = router.vtysh_cmd(
+        "show evpn arp-cache vni {} duplicate json".format(MOBILE_L2VNI), isjson=True
+    )
+    entries = {("mac", mac): entry for mac, entry in macs.get("macs", {}).items()}
+    entries.update(
+        (("ip", ip), entry) for ip, entry in ips.items()
+        if ip != "numArpNd" and isinstance(entry, dict)
+    )
+    return entries
+
+
+def _host_for(kind, address):
+    "Return the host name that owns a MAC or IP address, or None."
+    for spec in LEAVES.values():
+        for host, (ip, mac) in spec["hosts"].items():
+            if (mac.lower() if kind == "mac" else ip.split("/")[0]) == address.lower():
+                return host
+    return None
+
+
+# (leaf, kind, address) -> host, for entries flagged at the previous sample.
+_dad_flagged = {}
+
+
+def _dad_counts(tgen):
+    """Count distinct duplicate MACs and IPs across the mobile leaves.
+
+    Each entry that becomes flagged or is cleared since the previous sample is
+    logged and sent to the visualizer as a DAD_EVENT. Times are when the sample
+    saw the change, so they are up to one sample interval after zebra flagged it.
+    """
+    flagged, errors = {}, []
+    for leaf in _mobile_leaves():
+        try:
+            entries = _leaf_dad_entries(tgen.gears[leaf])
+        except Exception:  # pylint: disable=broad-except
+            # Unknown, not zero: keep this leaf's previous flags.
+            errors.append(leaf)
+            flagged.update({k: v for k, v in _dad_flagged.items() if k[0] == leaf})
+            continue
+        for (kind, address), entry in entries.items():
+            key = (leaf, kind, address)
+            flagged[key] = _dad_flagged.get(key) or {
+                "host": _host_for(kind, address),
+                "count": entry.get("detectionCount"),
+            }
+
+    elapsed = round(time.monotonic() - _graph_started, 1)
+    changes = [("detected", k, v) for k, v in flagged.items() if k not in _dad_flagged]
+    changes += [("cleared", k, v) for k, v in _dad_flagged.items() if k not in flagged]
+    for event, (leaf, kind, address), info in changes:
+        logger.warning(
+            "DAD %s at t=%.1fs (%s): host %s %s %s on %s",
+            event, elapsed, time.strftime("%H:%M:%S"), info["host"] or "unknown",
+            kind.upper(), address, leaf,
+        )
+        _viz_post({
+            "action": "DAD_EVENT", "event": event, "t": elapsed,
+            "ts": time.strftime("%H:%M:%S"), "host": info["host"], "leaf": leaf,
+            "kind": kind, "address": address, "count": info["count"],
+        })
+    _dad_flagged.clear()
+    _dad_flagged.update(flagged)
+
+    return {
+        "macs": len({a for (_, k, a) in flagged if k == "mac"}),
+        "ips": len({a for (_, k, a) in flagged if k == "ip"}),
+        "errors": errors,
+    }
+
+
 def _route_sampler(tgen):
     "Periodically send per-leaf BGP EVPN route counts to the visualizer."
     if not _viz_post({"action": "ROUTE_SAMPLE_RESET"}):
         return
 
     metrics = ("macip", "evpn", "pfx_rcvd")
+    _dad_flagged.clear()
     while not _sampler_stop.wait(ROUTE_SAMPLE_INTERVAL):
+        elapsed = round(time.monotonic() - _graph_started, 1)
         sample = {m: {"total": 0, "per_router": {}} for m in metrics}
         for leaf in LEAVES:
             try:
@@ -305,8 +390,13 @@ def _route_sampler(tgen):
         event = {
                 "action": "ROUTE_SAMPLE",
                 "ts": time.strftime("%H:%M:%S"),
+                "t": elapsed,
                 "metrics": sample,
+                "dad": _dad_counts(tgen),
             }
+        if _rt2_counter:
+            # RT-2 UPDATEs the leaves sent since the previous sample.
+            event["rt2_messages"] = _rt2_counter.take()
         _viz_post(event)
         if _monitor:
             _monitor.route_sample(event)
@@ -438,16 +528,28 @@ def setup_module(mod):
     for rname, router in tgen.routers().items():
         logger.info("Loading router %s", rname)
         router.net.performance_logging = True
-        bmp = (EXPERIMENT.profile if EXPERIMENT else 'full') in ('bmp', 'full')
+        # BMP and the EVPN monitor only run for CLI experiment sweeps
+        # (run_experiments.py); runs from the visualizer page stay lean.
+        bmp = bool(EXPERIMENT) and EXPERIMENT.profile in ('bmp', 'full')
         config_path = Path(tgen.logdir) / (rname + '-capstone.conf')
         config_path.write_text(router_config(rname, LEAVES, SPINES, bmp=bmp))
         router.load_frr_config(str(config_path), daemons=['zebra', ('bgpd', '-M bmp' if bmp else '')])
 
-    _monitor = EvpnMonitor(tgen, LEAVES, _viz_post, VISUALIZER_URL, EXPERIMENT, SPINES)
+    _monitor = EvpnMonitor(tgen, LEAVES, _viz_post, VISUALIZER_URL, EXPERIMENT, SPINES) if EXPERIMENT else None
     mod.capture = None
     if EXPERIMENT and EXPERIMENT.capture:
         mod.capture = Capture(tgen, _monitor.path, list(_monitor.observers) + list(SPINES), _expected_peers())
         mod.capture.start()
+
+    global _rt2_counter, _graph_started
+    _graph_started = time.monotonic()
+    if ENABLE_LIVE_ROUTE_GRAPH:
+        # Started before the routers so the initial RT-2 burst is counted too.
+        _rt2_counter = Rt2Counter(tgen, {
+            leaf: (spec["lo"], "eth-{}".format(next(iter(SPINES))))
+            for leaf, spec in LEAVES.items()
+        })
+        _rt2_counter.start()
 
     tgen.start_router()
 
@@ -455,7 +557,8 @@ def setup_module(mod):
         _viz_publish_configs(tgen)
         _viz_mobility_status("running", "Test starting")
 
-    _monitor.start()
+    if _monitor:
+        _monitor.start()
 
     if ENABLE_LIVE_ROUTE_GRAPH:
         _sampler_stop.clear()
@@ -467,11 +570,14 @@ def setup_module(mod):
 
 def teardown_module(mod):
     "Teardown the pytest environment"
-    global _monitor
+    global _monitor, _rt2_counter
     _sampler_stop.set()
     sampler = getattr(mod, "route_sampler", None)
     if sampler:
         sampler.join(timeout=10)
+    if _rt2_counter:
+        _rt2_counter.stop()
+        _rt2_counter = None
     if _monitor:
         _monitor.stop()
         directory, metadata = _monitor.path, _monitor.meta
@@ -905,26 +1011,35 @@ def _sync_added_hosts(tgen, placement):
     return True
 
 
-def _run_move(tgen, placement, hosts):
-    "Move selected hosts to random leaves and return the seconds EVPN took to converge."
-    started = time.monotonic()
+def _start_move(tgen, placement, hosts):
+    "Move selected hosts to random leaves without waiting for EVPN to converge."
     moves = move_hosts_to_random_leaf(
         tgen, placement, hosts, _mobile_leaves(), MOBILE_L2BR, MOBILE_GW,
         observe_factory=_monitor.move_callback if _monitor else None,
     )
     logger.info("Random host moves: %s", moves)
     _viz_publish_moves(moves)
+    return moves
 
+
+def _wait_converged(tgen, placement):
+    "Wait until EVPN reflects placement and every host reaches the Controller."
     _, result = topotest.run_and_expect(
         lambda: _hosts_converged(tgen, placement), None, count=120, wait=0.25
     )
     assert result is None, result
-    converged = time.monotonic() - started
-
     _, result = topotest.run_and_expect(
         lambda: _hosts_reaching_controller(tgen, placement), None, count=30, wait=1
     )
     assert result is None, result
+
+
+def _run_move(tgen, placement, hosts):
+    "Move selected hosts to random leaves and return the seconds EVPN took to converge."
+    started = time.monotonic()
+    moves = _start_move(tgen, placement, hosts)
+    _wait_converged(tgen, placement)
+    converged = time.monotonic() - started
     logger.info("Moved %d hosts in %.2fs", len(moves), converged)
     return converged
 
@@ -932,34 +1047,53 @@ def _run_move(tgen, placement, hosts):
 def _run_move_request(tgen, placement, request, deadline):
     """Run the moves in a button request and return a summary for the page.
 
-    The interval runs from the end of one move, once EVPN has converged and the
-    hosts reach the Controller, to the start of the next. Moves stop early if the
-    hold expires.
+    The interval runs from the start of one move to the start of the next, so
+    moves follow a fixed schedule and never wait for EVPN to converge. If a move
+    takes longer than the interval, the next one starts as soon as it finishes.
+    Convergence and Controller reachability are checked once, after the last
+    move. Moves stop early if the hold expires.
     """
     total = request["moves"]
     interval = request["interval"]
-    slowest = 0.0
     hosts = select_hosts(placement, request["robots"])
     logger.info("Selected %d robots for this request: %s", len(hosts), sorted(hosts))
 
+    first = time.monotonic()
+    behind = 0
+    done = 0
     for number in range(1, total + 1):
-        if number > 1:
+        due = first + (number - 1) * interval
+        wait = due - time.monotonic()
+        if wait > 0:
             _viz_mobility_status(
-                "running", "Waiting {:g}s before move {}".format(interval, number)
+                "running", "Waiting {:.1f}s before move {}".format(wait, number)
             )
-            time.sleep(min(interval, max(0, deadline - time.monotonic())))
+            time.sleep(min(wait, max(0, deadline - time.monotonic())))
+        elif number > 1 and wait < -0.1:
+            behind += 1
         if time.monotonic() >= deadline:
-            return "Hold ended after {} of {} moves".format(number - 1, total)
+            break
 
         # Keep the cohort fixed; apply pending host changes between requests.
         _viz_mobility_status(
             "running", "Move {} of {} ({} robots)".format(number, total, len(hosts))
         )
-        slowest = max(slowest, _run_move(tgen, placement, hosts))
+        last = time.monotonic()
+        _start_move(tgen, placement, hosts)
+        done += 1
 
-    return "Finished {} moves of {} hosts, slowest converged in {:.2f}s".format(
-        total, len(hosts), slowest
+    if not done:
+        return "Hold ended before the first move"
+    _viz_mobility_status("running", "Waiting for EVPN to converge after move {}".format(done))
+    _wait_converged(tgen, placement)
+    converged = time.monotonic() - last
+
+    summary = "Finished {} of {} moves of {} hosts, {:g}s apart; converged {:.2f}s after the last move".format(
+        done, total, len(hosts), interval, converged
     )
+    if behind:
+        summary += " ({} moves started late: a move took longer than the interval)".format(behind)
+    return summary
 
 
 def _serve_move_requests(tgen, placement):
