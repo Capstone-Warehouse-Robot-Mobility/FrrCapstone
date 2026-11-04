@@ -68,21 +68,38 @@ def _announce_host(tgen, host, gw):
     tgen.net[host].cmd("ip neigh flush dev eth0; ping -c 2 -W 1 {}".format(gw))
 
 
-def move_hosts_to_random_leaf(tgen, placement, hosts, leaves, l2br, gw):
+def move_hosts_to_random_leaf(tgen, placement, hosts, leaves, l2br, gw, observe_factory=None):
     """Move each selected host to a random different eligible leaf.
 
     placement maps host name -> current leaf and is updated as ports move.
     Return a dict of host name -> (old leaf, new leaf).
     """
     moves = plan_random_moves(placement, hosts, leaves)
+    observe = observe_factory(moves) if observe_factory else None
 
     def _move(host):
         old_leaf, new_leaf = moves[host]
-        _move_port(tgen, host, old_leaf, new_leaf, l2br)
-        placement[host] = new_leaf
+        if observe:
+            observe(host, "started")
+        try:
+            _move_port(tgen, host, old_leaf, new_leaf, l2br)
+            placement[host] = new_leaf
+        except Exception as error:
+            if observe:
+                observe(host, "failed", str(error))
+            raise
+        if observe:
+            observe(host, "attached")
+
+    def _announce(host):
+        if observe:
+            observe(host, "announcement_started")
+        _announce_host(tgen, host, gw)
+        if observe:
+            observe(host, "announcement_finished")
 
     in_parallel(_move, moves)
-    in_parallel(lambda host: _announce_host(tgen, host, gw), moves)
+    in_parallel(_announce, moves)
     return moves
 
 

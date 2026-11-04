@@ -1000,6 +1000,7 @@ class TopoRouter(TopoGear):
             if (
                 enabled
                 and not self.net.unified_config
+                and not getattr(self.net, "performance_logging", False)
                 and daemon != "snmpd"
                 and daemon != "snmptrapd"
                 and daemon != "fpm_listener"
@@ -1080,6 +1081,7 @@ class TopoRouter(TopoGear):
             if (
                 enabled
                 and not self.net.unified_config
+                and not getattr(self.net, "performance_logging", False)
                 and daemon != "snmpd"
                 and daemon != "snmptrapd"
                 and daemon != "fpm_listener"

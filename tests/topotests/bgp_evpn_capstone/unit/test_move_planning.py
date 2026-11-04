@@ -54,6 +54,24 @@ class MovePlanningTests(unittest.TestCase):
             else:
                 self.assertEqual(self.placement[host], old)
 
+    def test_monitor_observes_actual_random_destinations(self):
+        observed, events = {}, []
+
+        def factory(plan):
+            observed.update(plan)
+            return lambda host, phase: events.append((host, phase))
+
+        with patch.object(moves, "_move_port"), patch.object(moves, "_announce_host"):
+            result = moves.move_hosts_to_random_leaf(
+                None, self.placement, ["host0"], self.leaves, "br1000", "45.0.0.1",
+                observe_factory=factory,
+            )
+        self.assertEqual(observed, result)
+        self.assertEqual(self.placement["host0"], observed["host0"][1])
+        self.assertEqual(events, [("host0", phase) for phase in (
+            "started", "attached", "announcement_started", "announcement_finished"
+        )])
+
     def test_no_alternative_leaf_rejected(self):
         with self.assertRaises(ValueError):
             moves.plan_random_moves({"host": "leaf1"}, ["host"], ["leaf1"])

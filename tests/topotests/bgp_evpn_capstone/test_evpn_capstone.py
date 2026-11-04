@@ -45,6 +45,8 @@ MOBILITY_HOLD_SECONDS by hand to keep the topology up for several requests.
 
 import json
 import os
+from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
@@ -65,6 +67,13 @@ from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
 from host_allocation import host_identity, initial_hosts
 from move_hosts import delete_host, in_parallel, move_hosts_to_random_leaf, select_hosts
+from move_hosts import _move_port
+from evpn_monitor import EvpnMonitor
+from experiment import Experiment, run_schedule
+from benchmark_topology import leaves_for, router_config
+from bgp_capture import Capture, analyze_captures
+
+EXPERIMENT = Experiment.parse(json.loads(os.environ['CAPSTONE_EXPERIMENT'])) if os.environ.get('CAPSTONE_EXPERIMENT') else None
 
 pytestmark = [pytest.mark.bgpd, pytest.mark.evpn]
 
@@ -122,6 +131,9 @@ LEAVES = {
     },
 }
 
+if EXPERIMENT:
+    LEAVES = leaves_for(EXPERIMENT)
+
 # Host name -> MAC, and how many hosts each leaf has before any are added.
 HOST_MACS = {
     host: addresses[1]
@@ -137,12 +149,13 @@ TENANT_VRF = "VRF500"
 VISUALIZER_URL = os.environ.get("VISUALIZER_URL", "http://127.0.0.1:5000")
 
 ENABLE_LIVE_ROUTE_GRAPH = (
-    os.environ.get("ENABLE_LIVE_ROUTE_GRAPH", "true").lower() == "true"
+    os.environ.get("ENABLE_LIVE_ROUTE_GRAPH", "false").lower() == "true" and not EXPERIMENT
 )
 ROUTE_SAMPLE_INTERVAL = max(
     0.5, float(os.environ.get("ROUTE_SAMPLE_INTERVAL_SECONDS", "1.0"))
 )
 _sampler_stop = threading.Event()
+_monitor = None
 
 MOBILE_L2VNI = 1000
 MOBILE_L2BR = "br1000"
@@ -289,13 +302,14 @@ def _route_sampler(tgen):
                 sample[m]["per_router"][leaf] = counts[m]
                 sample[m]["total"] += counts[m]
 
-        _viz_post(
-            {
+        event = {
                 "action": "ROUTE_SAMPLE",
                 "ts": time.strftime("%H:%M:%S"),
                 "metrics": sample,
             }
-        )
+        _viz_post(event)
+        if _monitor:
+            _monitor.route_sample(event)
 
 
 def _cable_host(tgen, leaf, host):
@@ -399,10 +413,12 @@ def _added_hosts(leaf):
 
 def setup_module(mod):
     "Sets up the pytest environment"
-    for leaf, count in _viz_added_host_counts().items():
-        for _ in range(count):
-            _plan_added_host(leaf)
+    if not EXPERIMENT:
+        for leaf, count in _viz_added_host_counts().items():
+            for _ in range(count):
+                _plan_added_host(leaf)
 
+    global _monitor
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
 
@@ -421,13 +437,25 @@ def setup_module(mod):
 
     for rname, router in tgen.routers().items():
         logger.info("Loading router %s", rname)
-        router.load_frr_config(os.path.join(CWD, "{}/frr.conf".format(rname)))
+        router.net.performance_logging = True
+        bmp = (EXPERIMENT.profile if EXPERIMENT else 'full') in ('bmp', 'full')
+        config_path = Path(tgen.logdir) / (rname + '-capstone.conf')
+        config_path.write_text(router_config(rname, LEAVES, SPINES, bmp=bmp))
+        router.load_frr_config(str(config_path), daemons=['zebra', ('bgpd', '-M bmp' if bmp else '')])
+
+    _monitor = EvpnMonitor(tgen, LEAVES, _viz_post, VISUALIZER_URL, EXPERIMENT, SPINES)
+    mod.capture = None
+    if EXPERIMENT and EXPERIMENT.capture:
+        mod.capture = Capture(tgen, _monitor.path, list(_monitor.observers) + list(SPINES), _expected_peers())
+        mod.capture.start()
 
     tgen.start_router()
 
     if _viz_publish_topology():
         _viz_publish_configs(tgen)
         _viz_mobility_status("running", "Test starting")
+
+    _monitor.start()
 
     if ENABLE_LIVE_ROUTE_GRAPH:
         _sampler_stop.clear()
@@ -439,12 +467,27 @@ def setup_module(mod):
 
 def teardown_module(mod):
     "Teardown the pytest environment"
+    global _monitor
     _sampler_stop.set()
     sampler = getattr(mod, "route_sampler", None)
     if sampler:
         sampler.join(timeout=10)
+    if _monitor:
+        _monitor.stop()
+        directory, metadata = _monitor.path, _monitor.meta
+        _monitor = None
     tgen = get_topogen()
+    capture = getattr(mod, 'capture', None)
+    errors = capture.stop() if capture else []
     tgen.stop_topology()
+    # Decode only after the measurement and router teardown, avoiding decoder
+    # CPU contention with bgpd/Zebra during the performance experiment.
+    if capture:
+        result = analyze_captures(directory, metadata, errors)
+        output = json.loads((directory / 'results.json').read_text())
+        output['capture'] = result
+        (directory / 'results.json.tmp').write_text(json.dumps(output, indent=2))
+        (directory / 'results.json.tmp').replace(directory / 'results.json')
 
 
 def test_routers_running():
@@ -542,7 +585,13 @@ def _prime_host_adjacencies(tgen):
         for host in spec["hosts"]:
             # Best effort: pinging the gateway triggers ARP so the leaf
             # learns the host adjacency and originates a Type-2 route.
-            tgen.net[host].cmd("ping -c 2 -W 1 {}".format(gw))
+            if EXPERIMENT:
+                ip, mac = spec['hosts'][host]
+                proc = tgen.net[host].popen([sys.executable, str(Path(CWD) / 'announce.py'), mac, ip.split('/')[0], gw])
+                if proc.wait(timeout=5):
+                    raise RuntimeError('Host announcement failed: ' + host)
+            else:
+                tgen.net[host].cmd("ping -c 2 -W 1 {}".format(gw))
 
 
 def _l2vni_host_macs(l2vni):
@@ -679,7 +728,7 @@ def test_evpn_type5_routes_imported():
         pytest.skip(tgen.errors)
 
     for leaf, spec in LEAVES.items():
-        remote_subnet = "45.0.0.0/24" if spec["l2vni"] != 1000 else "20.0.0.0/24"
+        remote_subnet = ("45.0.0.0/16" if EXPERIMENT else "45.0.0.0/24") if spec["l2vni"] != 1000 else "20.0.0.0/24"
         router = tgen.gears[leaf]
         _, result = topotest.run_and_expect(
             lambda r=router, p=remote_subnet: _vrf_has_bgp_route(r, p),
@@ -703,7 +752,7 @@ def test_evpn_type2_routes_imported():
 
     _prime_host_adjacencies(tgen)
 
-    leaf5 = tgen.gears["leaf5"]
+    leaf5 = tgen.gears[next(n for n, s in LEAVES.items() if s['l2vni'] == 2000)]
     for ip in _l2vni_host_ips(1000):
         prefix = "{}/32".format(ip)
         _, result = topotest.run_and_expect(
@@ -860,7 +909,8 @@ def _run_move(tgen, placement, hosts):
     "Move selected hosts to random leaves and return the seconds EVPN took to converge."
     started = time.monotonic()
     moves = move_hosts_to_random_leaf(
-        tgen, placement, hosts, _mobile_leaves(), MOBILE_L2BR, MOBILE_GW
+        tgen, placement, hosts, _mobile_leaves(), MOBILE_L2BR, MOBILE_GW,
+        observe_factory=_monitor.move_callback if _monitor else None,
     )
     logger.info("Random host moves: %s", moves)
     _viz_publish_moves(moves)
@@ -963,6 +1013,10 @@ def test_host_mobility():
         host: leaf for leaf in _mobile_leaves() for host in LEAVES[leaf]["hosts"]
     }
 
+    if EXPERIMENT:
+        _run_experiment(tgen, placement)
+        return
+
     try:
         failures = []
         handled_request = False
@@ -976,6 +1030,47 @@ def test_host_mobility():
     finally:
         if not MOBILITY_RUN_ONCE:
             _viz_mobility_status("ended", "Test finished")
+
+
+def _run_experiment(tgen, placement):
+    """Measure a scheduled workload without convergence or ping gating."""
+    ring = _mobile_leaves()
+    hosts = {h['host']: h for h in _monitor.hosts}
+    _monitor.record('experiment', phase='warmup', settings=EXPERIMENT.as_dict())
+    if _monitor.collect_bmp:
+        # Only the leaf VTEPs must be synced: they carry the robot routes.
+        # Spines are transit and legitimately stay in BMP "syncing" state.
+        required = set(_monitor.observers)
+        until = time.monotonic() + 60
+        while time.monotonic() < until and not required <= _monitor.bmp_ready:
+            time.sleep(.2)
+        if not required <= _monitor.bmp_ready:
+            _monitor.record('health', source='bmp', status='gap', detail='BMP baseline not ready before workload')
+    _monitor.record('experiment', phase='started', settings=EXPERIMENT.as_dict())
+
+    def move(host, move_id, scheduled):
+        old = placement[host]
+        new = ring[(ring.index(old) + 1) % len(ring)]
+        observe = _monitor.move_callback({host: (old, new)}, move_id, scheduled)
+        observe(host, 'started')
+        try:
+            _move_port(tgen, host, old, new, MOBILE_L2BR)
+            placement[host] = new
+            observe(host, 'attached')
+            observe(host, 'announcement_started')
+            proc = tgen.net[host].popen([sys.executable, str(Path(CWD) / 'announce.py'), hosts[host]['mac'], hosts[host]['ip'], MOBILE_GW])
+            if proc.wait(timeout=5):
+                raise RuntimeError('ARP announcement failed')
+            observe(host, 'announcement_finished')
+        except Exception as error:
+            observe(host, 'failed', str(error))
+            # Preserve the run and remaining evidence instead of stopping at the
+            # first generator failure. These are not control-plane failures.
+
+    run_schedule(EXPERIMENT, placement, move, _monitor.record)
+    _monitor.record('experiment', phase='recovery', seconds=EXPERIMENT.recovery)
+    time.sleep(EXPERIMENT.recovery)
+    _monitor.record('experiment', phase='ended')
 
 
 if __name__ == "__main__":

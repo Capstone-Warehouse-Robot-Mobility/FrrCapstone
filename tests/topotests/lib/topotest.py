@@ -2278,10 +2278,16 @@ class Router(Node):
                 if lttng_fork_pre:
                     cmdenv = "LD_PRELOAD={} {}".format(lttng_fork_pre, cmdenv)
 
-                cmdopt = "{} --command-log-always ".format(daemon_opts)
+                # Performance experiments opt out of test-only command logging.
+                performance_logging = getattr(self, "performance_logging", False)
+                cmdopt = "{} {} ".format(
+                    daemon_opts, "" if performance_logging else "--command-log-always"
+                )
                 if instance != None:
                     cmdopt += " --instance " + instance
-                cmdopt += "--log file:{}.log --log-level debug".format(dfname)
+                cmdopt += "--log file:{}.log --log-level {}".format(
+                    dfname, "warnings" if performance_logging else "debug"
+                )
 
                 if daemon in logd_options:
                     logdopt = logd_options[daemon]
