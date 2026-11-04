@@ -552,6 +552,17 @@ The route chart plots BGP EVPN route counts per leaf while the test runs. Every 
 
 Use the buttons above the chart to switch metrics. The chart draws one line per leaf plus a dashed `total` line. The boxes below the chart show the latest fabric-wide total for each metric. A small live view of the topology appears beside the chart, or above it on narrower screens.
 
+The **Container Health** panel updates every 2 seconds:
+
+| Value | Meaning |
+| --- | --- |
+| CPU | Share of all container CPUs in use, so `100%` means every CPU is busy |
+| Memory | Memory in use against the limit, matching `docker stats` |
+| Processes | Processes running in the container, including all routers and hosts |
+| FRR daemons | FRR daemons running across all routers; `0` means no topology is up |
+
+The status shows `High usage` when CPU or memory reaches 90%.
+
 During host mobility, watch the RT-2 metric. When a host moves, the old leaf withdraws its MAC/IP route and the new leaf advertises it, so each leaf's line shows how it converges. Section 13.1 explains how to trigger a move.
 
 Start the visualizer server first:
