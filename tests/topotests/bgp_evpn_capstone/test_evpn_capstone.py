@@ -74,6 +74,7 @@ from experiment import Experiment, run_schedule
 from benchmark_topology import leaves_for, router_config
 from bgp_capture import Capture, analyze_captures
 from rt2_counter import Rt2Counter
+from experiment_results import Assessment
 
 EXPERIMENT = Experiment.parse(json.loads(os.environ['CAPSTONE_EXPERIMENT'])) if os.environ.get('CAPSTONE_EXPERIMENT') else None
 
@@ -158,7 +159,13 @@ ROUTE_SAMPLE_INTERVAL = max(
 )
 _sampler_stop = threading.Event()
 _rt2_counter = None
-_graph_started = None  # time 0 on the route chart's x axis
+_graph_started = None  # time 0 on the route chart's x axis: the first move's start
+_moves_started = None  # set once the first move starts; no samples are sent before
+# A robot's move has converged within the deadline if every mobile leaf's FRR MAC
+# state shows it at its new leaf no later than this many seconds after its port
+# is attached to the new leaf.
+INSTALL_DEADLINE_SECONDS = float(os.environ.get("INSTALL_DEADLINE_SECONDS", "2"))
+_install = None  # live _InstallTracker while the route graph runs
 _monitor = None
 
 MOBILE_L2VNI = 1000
@@ -367,6 +374,121 @@ def _dad_counts(tgen):
     }
 
 
+# Final unknowns: the deadline fell between two samples, the robot moved again
+# before the leaf was seen, or collection had a gap.
+_UNKNOWN_OUTCOMES = ("deadline_between_samples", "superseded_unobserved", "observation_gap")
+
+
+class _InstallTracker:
+    """Feed moves and FRR MAC samples to experiment_results.Assessment, live.
+
+    Assessment is the same classifier the experiment harness uses: the first
+    correct sample gives an upper bound, an earlier wrong one a lower bound, so a
+    deadline crossed between samples stays unknown instead of being guessed.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.moves = 0
+        # Slowest robot convergence seen this run, in seconds; it only goes up.
+        self.max_convergence = None
+        self.assessment = Assessment({
+            "run_id": "live",
+            "observers": _mobile_leaves(),
+            "vteps": {leaf: LEAVES[leaf]["lo"] for leaf in _mobile_leaves()},
+            "experiment": {"deadline": INSTALL_DEADLINE_SECONDS},
+        }, stimulus_phase="attached")  # clock starts once the port is on the new leaf
+
+    def _ingest(self, record):
+        now = time.monotonic()
+        record.setdefault("monotonic", now)
+        record.setdefault("elapsed", now - _graph_started)
+        with self.lock:
+            self.assessment.ingest(record)
+
+    def move_callback(self, moves):
+        "observe_factory for move_hosts_to_random_leaf: one move_id per batch."
+        with self.lock:
+            self.moves += 1
+            move_id = self.moves
+
+        def observe(host, phase, detail=None):
+            old_leaf, new_leaf = moves[host]
+            self._ingest({"kind": "move", "move_id": move_id, "host": host, "phase": phase,
+                          "old_leaf": old_leaf, "new_leaf": new_leaf, "detail": detail})
+        return observe
+
+    def sample(self, tgen):
+        "Query each mobile leaf's MAC table once and record it for moving hosts."
+        with self.lock:
+            hosts = list(self.assessment.current)
+        if not hosts:
+            return
+        for leaf in _mobile_leaves():
+            started = time.monotonic() - _graph_started
+            try:
+                output = tgen.gears[leaf].vtysh_cmd(
+                    "show evpn mac vni {} json".format(MOBILE_L2VNI), isjson=True
+                )
+            except Exception:  # pylint: disable=broad-except
+                continue  # no sample: the pair stays unknown, never assumed correct
+            macs = output.get("macs", output)
+            for host in hosts:
+                entry = macs.get(HOST_MACS.get(host), {})
+                state = dict(entry, availability="available" if entry else "missing")
+                self._ingest({"kind": "state", "source": "mac", "observer": leaf, "host": host,
+                              "sample_started_elapsed": started, "state": state})
+
+    def counts(self):
+        """Robot/move convergence so far, in total and per move.
+
+        A robot's move has converged within the deadline when every mobile leaf
+        shows it at its new leaf within the deadline. It is late if any leaf was
+        late, unknown if no leaf was late but one is unknown once all are
+        settled, and pending otherwise.
+        """
+        with self.lock:
+            rows = list(self.assessment.rows())
+        robots = {}
+        for row in rows:
+            robot = robots.setdefault((row["move_id"], row["host"]),
+                                      {"t": None, "outcomes": [], "upper_ms": []})
+            robot["outcomes"].append(row["outcome"])
+            robot["upper_ms"].append(row["upper_ms"])
+            if row["stimulus_elapsed"] is not None:
+                t = round(row["stimulus_elapsed"], 1)
+                robot["t"] = t if robot["t"] is None else min(robot["t"], t)
+
+        totals = dict.fromkeys(("within_deadline", "late", "unknown", "pending"), 0)
+        per_move = {}
+        for (move_id, _), robot in robots.items():
+            outcomes = robot["outcomes"]
+            if all(u is not None for u in robot["upper_ms"]):
+                # Converged once its last leaf was first seen correct (upper bound).
+                seconds = max(robot["upper_ms"]) / 1000
+                if self.max_convergence is None or seconds > self.max_convergence:
+                    self.max_convergence = seconds
+            if all(o == "within_deadline" for o in outcomes):
+                result = "within_deadline"
+            elif "late" in outcomes:
+                result = "late"
+            elif all(o == "within_deadline" or o in _UNKNOWN_OUTCOMES for o in outcomes):
+                result = "unknown"
+            else:
+                result = "pending"
+            totals[result] += 1
+            move = per_move.setdefault(move_id, dict(
+                move_id=move_id, t=None, total=0, **dict.fromkeys(totals, 0)))
+            move[result] += 1
+            move["total"] += 1
+            if robot["t"] is not None:
+                move["t"] = robot["t"] if move["t"] is None else min(move["t"], robot["t"])
+        return dict(totals, total=len(robots), deadline=INSTALL_DEADLINE_SECONDS,
+                    max_convergence=self.max_convergence,
+                    # One entry per move (all robots moved together), in move order.
+                    per_move=[m for _, m in sorted(per_move.items()) if m["t"] is not None])
+
+
 def _route_sampler(tgen):
     "Periodically send per-leaf BGP EVPN route counts to the visualizer."
     if not _viz_post({"action": "ROUTE_SAMPLE_RESET"}):
@@ -374,7 +496,15 @@ def _route_sampler(tgen):
 
     metrics = ("macip", "evpn", "pfx_rcvd")
     _dad_flagged.clear()
-    while not _sampler_stop.wait(ROUTE_SAMPLE_INTERVAL):
+    # Fixed-rate schedule: one sample per interval, however long the queries take.
+    next_sample = time.monotonic() + ROUTE_SAMPLE_INTERVAL
+    while not _sampler_stop.wait(max(0, next_sample - time.monotonic())):
+        next_sample += ROUTE_SAMPLE_INTERVAL
+        if next_sample < time.monotonic():
+            # Queries took longer than the interval; skip ahead rather than burst.
+            next_sample = time.monotonic() + ROUTE_SAMPLE_INTERVAL
+        if _moves_started is None:
+            continue  # charts start at the first move
         elapsed = round(time.monotonic() - _graph_started, 1)
         sample = {m: {"total": 0, "per_router": {}} for m in metrics}
         for leaf in LEAVES:
@@ -397,6 +527,17 @@ def _route_sampler(tgen):
         if _rt2_counter:
             # RT-2 UPDATEs the leaves sent since the previous sample.
             event["rt2_messages"] = _rt2_counter.take()
+        if _install:
+            _install.sample(tgen)
+            install = event["install"] = _install.counts()
+            if install["total"]:
+                logger.info(
+                    "Convergence t=%.1fs: %d/%d robot moves converged within %gs, %d late, %d unknown, %d pending, max convergence %s",
+                    elapsed, install["within_deadline"], install["total"],
+                    install["deadline"], install["late"], install["unknown"], install["pending"],
+                    "n/a" if install["max_convergence"] is None
+                    else "<= {:.2f}s".format(install["max_convergence"]),
+                )
         _viz_post(event)
         if _monitor:
             _monitor.route_sample(event)
@@ -541,8 +682,9 @@ def setup_module(mod):
         mod.capture = Capture(tgen, _monitor.path, list(_monitor.observers) + list(SPINES), _expected_peers())
         mod.capture.start()
 
-    global _rt2_counter, _graph_started
+    global _rt2_counter, _graph_started, _moves_started
     _graph_started = time.monotonic()
+    _moves_started = None
     if ENABLE_LIVE_ROUTE_GRAPH:
         # Started before the routers so the initial RT-2 burst is counted too.
         _rt2_counter = Rt2Counter(tgen, {
@@ -560,7 +702,10 @@ def setup_module(mod):
     if _monitor:
         _monitor.start()
 
+    global _install
     if ENABLE_LIVE_ROUTE_GRAPH:
+        _install = _InstallTracker()
+
         _sampler_stop.clear()
         mod.route_sampler = threading.Thread(
             target=_route_sampler, args=(tgen,), daemon=True
@@ -570,7 +715,7 @@ def setup_module(mod):
 
 def teardown_module(mod):
     "Teardown the pytest environment"
-    global _monitor, _rt2_counter
+    global _monitor, _rt2_counter, _install
     _sampler_stop.set()
     sampler = getattr(mod, "route_sampler", None)
     if sampler:
@@ -578,6 +723,7 @@ def teardown_module(mod):
     if _rt2_counter:
         _rt2_counter.stop()
         _rt2_counter = None
+    _install = None
     if _monitor:
         _monitor.stop()
         directory, metadata = _monitor.path, _monitor.meta
@@ -1011,11 +1157,28 @@ def _sync_added_hosts(tgen, placement):
     return True
 
 
+def _mark_first_move():
+    """Make the first move's start time 0 on every chart, and start counting there.
+
+    RT-2 messages counted before it (the startup burst) are dropped, and the page
+    is told to clear its charts.
+    """
+    global _graph_started, _moves_started
+    if _moves_started is not None:
+        return
+    if _rt2_counter:
+        _rt2_counter.take()
+    _graph_started = _moves_started = time.monotonic()
+    _viz_post({"action": "ROUTE_SAMPLE_RESET"})
+
+
 def _start_move(tgen, placement, hosts):
     "Move selected hosts to random leaves without waiting for EVPN to converge."
+    _mark_first_move()
     moves = move_hosts_to_random_leaf(
         tgen, placement, hosts, _mobile_leaves(), MOBILE_L2BR, MOBILE_GW,
-        observe_factory=_monitor.move_callback if _monitor else None,
+        observe_factory=_monitor.move_callback if _monitor else
+        _install.move_callback if _install else None,
     )
     logger.info("Random host moves: %s", moves)
     _viz_publish_moves(moves)

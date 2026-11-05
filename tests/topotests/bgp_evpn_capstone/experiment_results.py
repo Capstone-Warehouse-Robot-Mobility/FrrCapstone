@@ -16,8 +16,10 @@ def percentile(values, fraction=.95):
 
 
 class Assessment:
-    def __init__(self, meta):
+    def __init__(self, meta, stimulus_phase='announcement_started'):
+        """stimulus_phase is the move phase that starts the response clock."""
         self.meta = meta
+        self.stimulus_phase = stimulus_phase
         self.moves = {}
         self.current = {}
         self.alerts = {}
@@ -77,7 +79,7 @@ class Assessment:
         move = self.moves.get(key)
         if not move:
             return
-        if phase == 'announcement_started':
+        if phase == self.stimulus_phase:
             move['stimulus'] = r['elapsed']
         if phase == 'failed':
             move['failed'] = True

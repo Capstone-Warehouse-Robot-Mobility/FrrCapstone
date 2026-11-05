@@ -137,27 +137,16 @@
         .rt2-section .chart-wrap {
             height: min(45vh, 340px);
         }
-        .dad-log {
-            margin: 0;
-            padding: 0;
-            list-style: none;
-            max-height: 180px;
-            overflow-y: auto;
-            font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-            font-size: 0.82rem;
+        .stat-sub {
+            margin-top: 2px;
+            font-size: 0.78rem;
         }
-        .dad-log li {
-            padding: 4px 0;
-            border-bottom: 1px solid rgba(36, 54, 73, 0.6);
-        }
-        .dad-log .detected { color: #ffbc60; }
-        .dad-log .cleared { color: var(--muted); }
         .stats {
             margin: 12px 0 2px;
             color: var(--muted);
             font-size: 0.88rem;
             display: grid;
-            grid-template-columns: repeat(4, minmax(140px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
             gap: 10px;
         }
 
@@ -264,7 +253,7 @@
             <h1 class="title">EVPN BGP Route Monitor</h1>
             <div class="meta">
                 <span class="dot"></span>
-                <span id="statusText">Waiting for samples...</span>
+                <span id="statusText">Waiting for the first move...</span>
             </div>
         </div>
 
@@ -287,7 +276,7 @@
 
         <div class="rt2-section">
             <h2>RT-2 messages sent by leaves</h2>
-            <p>MAC/IP routes each leaf originates (its own RD), counted on the wire on its uplink to spine1. Each line is the running total for all leaves since the test started.</p>
+            <p>MAC/IP routes each leaf originates (its own RD), counted on the wire on its uplink to spine1. Each line is the running total for all leaves since the first move.</p>
             <div class="chart-wrap">
                 <canvas id="rt2Chart"></canvas>
             </div>
@@ -298,19 +287,36 @@
         </div>
 
         <div class="rt2-section">
+            <h2>Converged within deadline</h2>
+            <p>One point per move, at the time the robots were attached to their new leaves. Y is the number of robots in that move. A robot has converged when every mobile leaf's FRR MAC table shows it at its new leaf (local on the new leaf, the new leaf's VTEP on the others), no later than <span id="installDeadline">2</span>&nbsp;s after its port is attached to the new leaf. Sampled once per second. <em>Unknown</em>: no leaf was late, but for at least one leaf the deadline fell between two samples, or the robot moved again before that leaf was seen. A move's points can still change until all its robots are settled (Pending below). The stats are totals for the whole run.</p>
+            <div class="chart-wrap">
+                <canvas id="installChart"></canvas>
+            </div>
+            <div class="stats">
+                <div class="stat">Converged in time<strong id="install-within">0</strong></div>
+                <div class="stat" title="Slowest robot convergence this run: when its last leaf was first seen correct after attach. An upper bound, limited by the 1 s sampling. Only goes up.">Max Converge Time<strong id="install-max">&ndash;</strong></div>
+                <div class="stat">Unknown<strong id="install-unknown">0</strong></div>
+                <div class="stat">Pending<strong id="install-pending">0</strong></div>
+                <div class="stat">Robot moves<strong id="install-total">0</strong></div>
+            </div>
+        </div>
+
+        <div class="rt2-section">
             <div class="section-header">
                 <div>
                     <h2>DAD events</h2>
-                    <p>When a host's MAC or IP became flagged as duplicate on a leaf, or was cleared. Times are when the sample saw it: up to one sample after zebra flagged it.</p>
+                    <p>Running totals of MAC/IP entries flagged as duplicate on a leaf, and of flags cleared, since the first move. A change is seen at the next sample, up to one sample after zebra made it. Each event (host, leaf, time) is also written to the test log.</p>
                 </div>
                 <div class="dad-box" id="dadBox" role="status"
-                     title="Distinct MACs and IPs zebra currently flags as duplicates on VNI 1000, across all leaves">
-                    <span>DAD flagged</span>
+                     title="MAC/IP entries flagged as duplicate on VNI 1000 since the first move, summed over all leaves">
+                    <span>DAD detected</span>
                     <span class="dad-value" id="dadValue">&ndash;</span>
-                    <span id="dadDetail">no sample yet</span>
+                    <span id="dadDetail">since first move</span>
                 </div>
             </div>
-            <ul class="dad-log" id="dadLog"><li class="cleared">No DAD events yet.</li></ul>
+            <div class="chart-wrap">
+                <canvas id="dadChart"></canvas>
+            </div>
         </div>
     </div>
 
@@ -334,7 +340,7 @@
                     x: {
                         type: 'linear',
                         min: 0,
-                        title: { display: true, text: 'Seconds since test start', color: '#a8c1da' },
+                        title: { display: true, text: 'Seconds since the first move', color: '#a8c1da' },
                         ticks: { color: '#a8c1da', maxTicksLimit: 10, precision: 0 },
                         grid: { color: 'rgba(80, 120, 160, 0.18)' }
                     },
@@ -376,42 +382,90 @@
             document.getElementById('total-withdraw').textContent = String(rt2Totals.withdraw);
         }
 
-        function showDad(dad) {
+        var installChart = new Chart(document.getElementById('installChart').getContext('2d'), {
+            type: 'line',
+            data: {
+                datasets: [
+                    { label: 'Converged within deadline (robots in this move)', data: [], borderColor: '#39d0ff',
+                      backgroundColor: '#39d0ff', borderWidth: 2, pointRadius: 3, tension: 0 },
+                    { label: 'Unknown (robots in this move)', data: [], borderColor: '#8798a8',
+                      backgroundColor: '#8798a8', borderWidth: 2, pointRadius: 3, tension: 0 }
+                ]
+            },
+            options: (function() {
+                var options = chartOptions();
+                options.plugins.tooltip = { callbacks: {
+                    title: function(items) { return 'Move ' + items[0].raw.move.move_id + ' at ' + items[0].raw.x + ' s'; },
+                    footer: function(items) {
+                        var m = items[0].raw.move;
+                        return 'of ' + m.total + ' robots \u00b7 late ' + m.late + ' \u00b7 pending ' + m.pending;
+                    }
+                } };
+                return options;
+            })()
+        });
+
+        function redrawInstall() {
+            var withInstall = samples.filter(function(s) { return s.install; });
+            var last = withInstall.length ? withInstall[withInstall.length - 1].install : null;
+            // One point per move, at the time its robots were attached to their new leaves; the latest sample has every move.
+            var moves = last ? last.per_move : [];
+            installChart.data.datasets[0].data = moves.map(function(m) {
+                return { x: m.t, y: m.within_deadline, move: m };
+            });
+            installChart.data.datasets[1].data = moves.map(function(m) {
+                return { x: m.t, y: m.unknown, move: m };
+            });
+            installChart.update('none');
+            document.getElementById('install-within').textContent = last ? String(last.within_deadline) : '0';
+            document.getElementById('install-max').textContent =
+                last && last.max_convergence != null ? '\u2264 ' + last.max_convergence.toFixed(2) + ' s' : '\u2013';
+            document.getElementById('install-unknown').textContent = last ? String(last.unknown) : '0';
+            document.getElementById('install-pending').textContent = last ? String(last.pending) : '0';
+            document.getElementById('install-total').textContent = last ? String(last.total) : '0';
+            if (last) {
+                document.getElementById('installDeadline').textContent = String(last.deadline);
+            }
+        }
+
+        // Running DAD totals, from DAD_EVENT messages.
+        var dadTotals = { detected: 0, cleared: 0, macs: 0, ips: 0 };
+        var dadUnknown = false;
+        var dadChart = new Chart(document.getElementById('dadChart').getContext('2d'), {
+            type: 'line',
+            data: {
+                datasets: [
+                    { label: 'Detected (total)', data: [], borderColor: '#ffbc60', backgroundColor: '#ffbc60',
+                      borderWidth: 2, pointRadius: 0, stepped: true },
+                    { label: 'Cleared (total)', data: [], borderColor: '#8ecae6', backgroundColor: '#8ecae6',
+                      borderWidth: 2, pointRadius: 0, stepped: true }
+                ]
+            },
+            options: chartOptions()
+        });
+
+        function redrawDad() {
+            var withDad = samples.filter(function(s) { return s.dadSum; });
+            dadChart.data.datasets[0].data = withDad.map(function(s) { return { x: s.t, y: s.dadSum.detected }; });
+            dadChart.data.datasets[1].data = withDad.map(function(s) { return { x: s.t, y: s.dadSum.cleared }; });
+            dadChart.update('none');
+
             var box = document.getElementById('dadBox');
-            if (!dad) {
-                box.classList.remove('flagged');
-                document.getElementById('dadValue').innerHTML = '&ndash;';
-                document.getElementById('dadDetail').textContent = 'no sample yet';
-                return;
-            }
-            var total = dad.macs + dad.ips;
-            var unknown = dad.errors && dad.errors.length;
-            box.classList.toggle('flagged', total > 0);
-            document.getElementById('dadValue').textContent = String(total) + (unknown ? '?' : '');
-            document.getElementById('dadDetail').textContent = unknown
-                ? dad.errors.length + ' leaf query failed'
-                : 'MAC ' + dad.macs + ' \u00b7 IP ' + dad.ips;
+            box.classList.toggle('flagged', dadTotals.detected > 0);
+            document.getElementById('dadValue').textContent = String(dadTotals.detected) + (dadUnknown ? '?' : '');
+            document.getElementById('dadDetail').textContent = dadUnknown
+                ? 'a leaf query failed'
+                : 'MAC ' + dadTotals.macs + ' \u00b7 IP ' + dadTotals.ips;
         }
 
-        var dadEvents = 0;
         function addDadEvent(msg) {
-            var log = document.getElementById('dadLog');
-            if (!dadEvents) {
-                log.innerHTML = '';
+            if (msg.event === 'detected') {
+                dadTotals.detected += 1;
+                dadTotals[msg.kind === 'mac' ? 'macs' : 'ips'] += 1;
+            } else if (msg.event === 'cleared') {
+                dadTotals.cleared += 1;
             }
-            dadEvents += 1;
-            var item = document.createElement('li');
-            item.className = msg.event === 'detected' ? 'detected' : 'cleared';
-            item.textContent = 't=' + msg.t.toFixed(1) + 's (' + msg.ts + ')  ' +
-                (msg.event === 'detected' ? 'DETECTED ' : 'cleared  ') +
-                (msg.host || 'unknown host') + '  ' + msg.kind.toUpperCase() + ' ' + msg.address +
-                ' on ' + msg.leaf + (msg.count != null ? '  (moves: ' + msg.count + ')' : '');
-            log.insertBefore(item, log.firstChild);
-        }
-
-        function clearDadLog() {
-            dadEvents = 0;
-            document.getElementById('dadLog').innerHTML = '<li class="cleared">No DAD events yet.</li>';
+            redrawDad();
         }
 
         function routerNames() {
@@ -437,15 +491,6 @@
                     spanGaps: true
                 };
             });
-            datasets.push({
-                label: 'total',
-                data: samples.map(function(s) { return { x: s.t, y: s.metrics[currentMetric].total }; }),
-                borderColor: '#ffffff',
-                borderDash: [6, 4],
-                borderWidth: 2,
-                pointRadius: 0,
-                tension: 0.2
-            });
             chart.data.datasets = datasets;
             chart.update('none');
         }
@@ -470,10 +515,14 @@
             document.getElementById('sampleCount').textContent = String(samples.length);
             document.getElementById('statusText').textContent = 'Live updates active';
             if (msg.dad) {
-                showDad(msg.dad);
+                // Totals at this sample; DAD_EVENTs for it arrive just before it.
+                msg.dadSum = { detected: dadTotals.detected, cleared: dadTotals.cleared };
+                dadUnknown = Boolean(msg.dad.errors && msg.dad.errors.length);
             }
             redraw();
             redrawRt2();
+            redrawInstall();
+            redrawDad();
         }
 
         function resetSeries() {
@@ -482,12 +531,14 @@
                 document.getElementById('total-' + m).textContent = '0';
             });
             document.getElementById('sampleCount').textContent = '0';
-            document.getElementById('statusText').textContent = 'Waiting for samples...';
+            document.getElementById('statusText').textContent = 'Waiting for the first move...';
             rt2Totals = { advertise: 0, withdraw: 0 };
-            showDad(null);
-            clearDadLog();
+            dadTotals = { detected: 0, cleared: 0, macs: 0, ips: 0 };
+            dadUnknown = false;
             redraw();
             redrawRt2();
+            redrawInstall();
+            redrawDad();
         }
 
         document.querySelectorAll('.metric-select button').forEach(function(btn) {
