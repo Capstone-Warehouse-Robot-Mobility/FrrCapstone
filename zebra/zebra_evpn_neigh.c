@@ -96,25 +96,21 @@ int remote_neigh_count(struct zebra_mac *zmac)
 int zebra_evpn_rem_neigh_install(struct zebra_evpn *zevpn,
 				 struct zebra_neigh *n, bool was_static)
 {
-	struct interface *vlan_if;
-	int flags;
-	int ret = 0;
+	/* Remote L2VNI neighbors are used for kernel ARP/ND suppression.
+	 * Do not install them: GARP must be able to update a migrated host's
+	 * neighbor entry without zebra restoring the old remote MAC.
+	 * Keep the EVPN neighbor active in zebra; L3VNI next-hop neighbors are
+	 * installed separately and are unaffected by this function.
+	 */
+	(void)zevpn;
+	(void)was_static;
 
 	if (!(n->flags & ZEBRA_NEIGH_REMOTE))
 		return 0;
 
-	vlan_if = zevpn_map_to_svi(zevpn, true);
-	if (!vlan_if)
-		return -1;
-
-	flags = DPLANE_NTF_EXT_LEARNED;
-	if (n->flags & ZEBRA_NEIGH_ROUTER_FLAG)
-		flags |= DPLANE_NTF_ROUTER;
 	ZEBRA_NEIGH_SET_ACTIVE(n);
 
-	dplane_rem_neigh_add(vlan_if, &n->ip, &n->emac, flags, was_static);
-
-	return ret;
+	return 0;
 }
 
 /*
@@ -813,7 +809,11 @@ static int zebra_evpn_neigh_uninstall(struct zebra_evpn *zevpn,
 	ZEBRA_NEIGH_SET_INACTIVE(n);
 	n->loc_seq = 0;
 
-	dplane_rem_neigh_delete(vlan_if, &n->ip);
+	/* Remote L2VNI neighbors are no longer installed in the kernel (see
+	 * zebra_evpn_rem_neigh_install), so there is nothing to delete. A
+	 * delete here would remove a neighbor the kernel learned locally from
+	 * the host itself, for example one that has just moved to this VTEP.
+	 */
 
 	return 0;
 }
@@ -2234,9 +2234,23 @@ void zebra_evpn_neigh_remote_uninstall(struct zebra_evpn *zevpn,
 		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL)) {
 			zebra_evpn_sync_neigh_del(n);
 		} else if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE)) {
+			/* The host may have moved here: its MAC is local now. Read
+			 * the kernel's entry for the IP so a neighbor already learned
+			 * from the host (whose ARP did not change the entry, so no
+			 * netlink event followed) is taken as local and advertised.
+			 */
+			bool mac_local = CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL);
+			struct interface *vlan_if = zevpn_map_to_svi(zevpn, true);
+
 			zebra_evpn_neigh_uninstall(zevpn, n);
 			zebra_evpn_neigh_del(zevpn, n);
 			zebra_evpn_deref_ip2mac(zevpn, mac);
+			if (mac_local && vlan_if) {
+				if (IS_ZEBRA_DEBUG_VXLAN)
+					zlog_debug("%s: IP %pIA remote entry removed and its MAC is local, read kernel for local entry",
+						   __func__, ipaddr);
+				dplane_neigh_read_specific_ip(zvrf->zns, ipaddr, vlan_if);
+			}
 		}
 	} else {
 		if (IS_ZEBRA_DEBUG_VXLAN)
