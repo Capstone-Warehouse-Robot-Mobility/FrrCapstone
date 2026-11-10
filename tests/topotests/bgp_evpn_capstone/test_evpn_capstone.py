@@ -970,7 +970,10 @@ def _run_experiment(tgen, placement):
                 retry = time.monotonic() + BMP_SYNC_RETRY_SECONDS
             time.sleep(.2)
         if not required <= _monitor.bmp_ready:
-            _monitor.record('health', source='bmp', status='gap', detail='BMP baseline not ready before workload')
+            # Name the leaves: their own route records may be incomplete early in the run.
+            missing = ', '.join(sorted(required - _monitor.bmp_ready))
+            _monitor.record('health', source='bmp', status='gap',
+                            detail=f'BMP baseline not ready before workload: {missing}')
     # Open sockets outside the timed workload; only active robots need ARP sockets.
     active = {host for _, host in EXPERIMENT.schedule(placement)}
     io = MobilityIO(tgen, {h: hosts[h] for h in active}, ring, MOBILE_L2BR,

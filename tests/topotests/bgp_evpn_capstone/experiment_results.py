@@ -12,6 +12,18 @@ from pathlib import Path
 from experiment import BMP_PROFILES
 
 
+def learned_at(move):
+    """When the destination leaf's MAC+IP route was first seen.
+
+    Its own BMP record, or failing that the earliest remote receipt: a remote
+    leaf can only receive a route the destination advertised. The destination's
+    record can be missing when its BMP initial sync has not finished, since
+    bgpd then holds back some updates.
+    """
+    times = [t for t in (move['local_bmp'], *move['bmp'].values()) if t is not None]
+    return min(times) if times else None
+
+
 def percentile(values, fraction=.95):
     values = sorted(v for v in values if v is not None and math.isfinite(v))
     return values[max(0, math.ceil(len(values)*fraction)-1)] if values else None
@@ -253,7 +265,7 @@ class Assessment:
         if unknown and self.collects_bmp:
             alerts.append(dict(level='unknown', message=f'{unknown} leaf/move outcomes cannot be classified from BMP BGP RIB evidence.'))
         # Absence is only conclusive once the run ended with intact collection.
-        unlearned = (sum(m['attached'] is not None and m['local_bmp'] is None
+        unlearned = (sum(m['attached'] is not None and learned_at(m) is None
                          and not (m['failed'] or m['skipped'] or m['gap'])
                          for m in self.moves.values())
                      if self.ended and self.collects_bmp else None)
@@ -261,10 +273,10 @@ class Assessment:
         # deadline, typically when the robot spoke again at its next move. The
         # remote outcomes of such moves are 'late', which alone hides the cause.
         deadline_ms = settings.get('deadline', 2) * 1000
-        late_learning = [(m['local_bmp'] - m['attached']) * 1000 for m in self.moves.values()
-                         if m['attached'] is not None and m['local_bmp'] is not None
-                         and not (m['failed'] or m['skipped'] or m['gap'])
-                         and (m['local_bmp'] - m['attached']) * 1000 > deadline_ms]
+        learn_ms = [(learned_at(m) - m['attached']) * 1000 for m in self.moves.values()
+                    if m['attached'] is not None and learned_at(m) is not None
+                    and not (m['failed'] or m['skipped'] or m['gap'])]
+        late_learning = [ms for ms in learn_ms if ms > deadline_ms]
         learned_late = len(late_learning) if self.ended and self.collects_bmp else None
         learned_late_median = percentile(late_learning, .5) if learned_late else None
         unsequenced = (sum(m['local_bmp'] is not None and not m['local_sequence']

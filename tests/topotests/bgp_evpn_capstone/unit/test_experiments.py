@@ -355,6 +355,20 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual(self.a.summary()['moves_without_mac_ip'], 0)
         self.assertEqual(self.a.summary()['moves_ip_learned_late'], 0)
 
+    def test_remote_receipt_confirms_learning_without_destination_record(self):
+        # The destination's own BMP record can be missing while its initial
+        # sync is unfinished; a remote leaf receiving its route still proves it.
+        self.advertise(3, observer='leaf1')
+        self.event('experiment', 4, phase='ended')
+        summary = self.a.summary()
+        self.assertEqual(summary['moves_without_mac_ip'], 0)
+        self.assertEqual(summary['moves_ip_learned_late'], 0)
+
+    def test_late_remote_receipt_without_destination_record_is_late(self):
+        self.advertise(9.5, observer='leaf1')
+        self.event('experiment', 10, phase='ended')
+        self.assertEqual(self.a.summary()['moves_ip_learned_late'], 1)
+
     def test_destination_learning_after_deadline_is_ip_learned_late(self):
         # FRR #14156: the IP is advertised, but only when the robot speaks again.
         self.advertise(9.5, observer='leaf2')
