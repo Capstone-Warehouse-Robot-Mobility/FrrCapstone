@@ -2204,6 +2204,50 @@ int zebra_evpn_neigh_gw_macip_add(struct interface *ifp,
 	return 0;
 }
 
+/*
+ * A remote MAC-IP route was withdrawn, but its MAC is now local here, so the
+ * host has most likely moved to this VTEP (FRR issue #14156).
+ *
+ * While the remote neighbor was installed (NUD_NOARP), the kernel ignored the
+ * host's ARP/NA, and the host may not send another. Deleting the entry would
+ * leave the IP unlearned until it does, and could also remove a local entry
+ * the kernel has just learned but zebra has not processed yet. Instead,
+ * replace the entry in place with a probe (RFC 9721 allows probing a host
+ * whose route was withdrawn). If the host answers, the kernel reports a
+ * local neighbor and zebra advertises it; if not, the kernel fails the entry
+ * and no route is advertised.
+ *
+ * Hosts on an Ethernet segment and duplicates are left to the existing
+ * handling. Returns true if a probe was sent; the caller still deletes the
+ * remote neighbor.
+ */
+static bool zebra_evpn_neigh_probe_moved_host(struct zebra_evpn *zevpn,
+					      struct zebra_neigh *n,
+					      struct zebra_mac *mac)
+{
+	struct interface *vlan_if;
+
+	if (!CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL) ||
+	    CHECK_FLAG(mac->flags, ZEBRA_MAC_DUPLICATE) ||
+	    CHECK_FLAG(n->flags, ZEBRA_NEIGH_DUPLICATE) || mac->es)
+		return false;
+
+	vlan_if = zevpn_map_to_svi(zevpn, false);
+	if (!vlan_if)
+		return false;
+
+	if (IS_ZEBRA_DEBUG_VXLAN)
+		zlog_debug("%s: IP %pIA MAC %pEA is now local on VNI %u, probing the host instead of deleting the remote neighbor",
+			   __func__, &n->ip, &mac->macaddr, zevpn->vni);
+
+	ZEBRA_NEIGH_SET_INACTIVE(n);
+	n->loc_seq = 0;
+	dplane_neigh_probe(vlan_if, &n->ip, &mac->macaddr,
+			   !!CHECK_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG));
+
+	return true;
+}
+
 void zebra_evpn_neigh_remote_uninstall(struct zebra_evpn *zevpn,
 				       struct zebra_vrf *zvrf,
 				       struct zebra_neigh *n,
@@ -2234,7 +2278,8 @@ void zebra_evpn_neigh_remote_uninstall(struct zebra_evpn *zevpn,
 		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL)) {
 			zebra_evpn_sync_neigh_del(n);
 		} else if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE)) {
-			zebra_evpn_neigh_uninstall(zevpn, n);
+			if (!zebra_evpn_neigh_probe_moved_host(zevpn, n, mac))
+				zebra_evpn_neigh_uninstall(zevpn, n);
 			zebra_evpn_neigh_del(zevpn, n);
 			zebra_evpn_deref_ip2mac(zevpn, mac);
 		}

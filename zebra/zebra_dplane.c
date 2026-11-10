@@ -6010,6 +6010,31 @@ enum zebra_dplane_result dplane_local_neigh_add(const struct interface *ifp,
 }
 
 /*
+ * Enqueue a probe of a neighbor whose MAC is local, replacing any existing
+ * entry for the IP in place (FRR issue #14156).
+ *
+ * NTF_EXT_LEARNED is not set, so the kernel no longer treats the entry as a
+ * zebra-owned remote neighbor: the host's answer is learned like any local
+ * neighbor and reaches zebra through the normal netlink path. No extended
+ * flags are sent, so this works on kernels without NDA_EXT_FLAGS.
+ */
+enum zebra_dplane_result dplane_neigh_probe(const struct interface *ifp,
+					    const struct ipaddr *ip,
+					    const struct ethaddr *mac,
+					    bool set_router)
+{
+	uint32_t ntf = 0;
+
+	if (set_router)
+		ntf |= DPLANE_NTF_ROUTER;
+
+	return neigh_update_internal(DPLANE_OP_NEIGH_INSTALL, ifp,
+				     (const void *)mac, AF_ETHERNET, ip, 0,
+				     ntf, DPLANE_NUD_PROBE,
+				     DPLANE_NEIGH_NO_EXTENSION, 0);
+}
+
+/*
  * Enqueue evpn neighbor delete for the dataplane.
  */
 enum zebra_dplane_result dplane_rem_neigh_delete(const struct interface *ifp,
