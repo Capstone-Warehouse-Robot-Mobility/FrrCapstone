@@ -35,6 +35,11 @@ def main():
     parser.add_argument('--mobility', choices=['prewired', 'namespace'], default='prewired')
     parser.add_argument('--no-capture', action='store_true')
     parser.add_argument('--seed', type=int, default=1)
+    # The environment variables are the older way to set these; flags win.
+    parser.add_argument('--arp-attempts', type=int, default=int(os.environ.get('CAPSTONE_ARP_ATTEMPTS', '3')),
+                        help='ARP requests per move; 1 models a single gratuitous ARP (FRR #14156)')
+    parser.add_argument('--evpn-debug', action='store_true', default=os.environ.get('CAPSTONE_EVPN_DEBUG') == '1',
+                        help='zebra/bgpd EVPN debug logging on leaves (slows zebra)')
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error('Run inside the lab container with sudo -E')
@@ -51,7 +56,8 @@ def main():
                 for profile in profiles:
                     plans.append(Experiment.parse(dict(robots=n, active=args.active or n, leaves=args.leaves, spines=args.spines,
                         cycles=args.cycles, interval=interval, recovery=args.recovery, deadline=args.deadline,
-                        pattern=args.pattern, mobility=args.mobility, profile=profile, seed=args.seed+repeat, capture=not args.no_capture)))
+                        pattern=args.pattern, mobility=args.mobility, profile=profile, seed=args.seed+repeat, capture=not args.no_capture,
+                        arp_attempts=args.arp_attempts, evpn_debug=args.evpn_debug)))
     for i, plan in enumerate(plans, 1):
         print(f'Experiment {i}/{len(plans)}: {json.dumps(plan.as_dict())}', flush=True)
         env = dict(os.environ, CAPSTONE_EXPERIMENT=json.dumps(plan.as_dict()), ENABLE_LIVE_ROUTE_GRAPH='false', MOBILITY_HOLD_SECONDS='0')

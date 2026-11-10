@@ -87,13 +87,13 @@ def isolation_errors(links, homes, leaf):
 MIRROR_BUFFER_BYTES = 64 * 1024 * 1024
 
 
-def router_config(name, leaves, spines, bmp=False, mirror=False):
+def router_config(name, leaves, spines, bmp=False, mirror=False, debug=False):
     leaf = name in leaves
     lo = leaves[name]['lo'] if leaf else spines[name]
     asn = 65010 + int(name[4:]) if leaf else 65000
     lines = ['frr defaults datacenter', f'hostname {name}', 'log timestamp precision 6',
              'no log commands', 'interface lo', f' ip address {lo}/32', '!']
-    if leaf and os.environ.get('CAPSTONE_EVPN_DEBUG') == '1':
+    if leaf and (debug or os.environ.get('CAPSTONE_EVPN_DEBUG') == '1'):
         # Diagnostic runs only: zebra's EVPN MAC/neighbor decisions and the
         # bgpd-zebra exchange. Logging adds load, so keep it off for measurements.
         # An absolute path: some builds cannot open the relative log file topotests passes.

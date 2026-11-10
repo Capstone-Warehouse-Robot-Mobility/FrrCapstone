@@ -12,7 +12,9 @@ function el(tag, text, parent, cls) {const n=document.createElement(tag); if(tex
 function svg(tag, attrs, parent, label) {const n=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,v);if(label!==undefined)n.textContent=label;parent.append(n);return n;}
 async function api(url, options) {const r=await fetch(url,{cache:'no-store',...options});const text=await r.text();let body=null;try{body=text?JSON.parse(text):null;}catch(error){throw new Error(`Server returned a non-JSON response (HTTP ${r.status}) for ${url}. The dashboard may be down or the request failed.`);}if(!r.ok)throw new Error((body&&body.error)||`Request failed (${r.status})`);return body;}
 function post(url,body) {return api(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});}
-function settings() {const f=$('settings').elements;const s={profile:f.profile.value,mobility:'prewired',pattern:f.pattern.value,capture:f.capture.checked};for(const k of ['robots','active','leaves','cycles','interval','seed','route_budget_ms'])s[k]=Number(f[k].value);return s;}
+function settings() {const f=$('settings').elements;const s={profile:f.profile.value,mobility:'prewired',pattern:f.pattern.value,capture:f.capture.checked,evpn_debug:f.evpn_debug.checked};for(const k of ['robots','active','leaves','spines','arp_attempts','cycles','interval','seed','route_budget_ms'])s[k]=Number(f[k].value);return s;}
+// Runs from before these settings existed carry no value; they used the defaults.
+function fabricLabel(s){return `${s.spines??2} spines · ${s.arp_attempts??3} ARP${(s.arp_attempts??3)===1?'':'s'}/move${s.evpn_debug?' · debug':''}`;}
 function workload() {const s=settings();$('settings').elements.active.setCustomValidity(s.active>s.robots?'Moving robots cannot exceed total robots.':'');$('load').textContent=s.pattern==='burst'?`${s.active} robots together, every ${fmt(s.interval)} s`:`${s.active} robots staggered across ${fmt(s.interval)} s`;$('load-detail').textContent=`${s.cycles} moves per robot · ${s.active*s.cycles} total moves · ${fmt(s.active/s.interval)} moves/s requested`;const labels=$('settings').querySelectorAll('label');for(const label of labels)if(label.contains($('settings').elements.interval))label.firstChild.textContent=s.pattern==='burst'?'Seconds between moves':'Seconds between each robot’s moves';}
 $('settings').addEventListener('input',workload);workload();
 $('settings').addEventListener('submit',async e=>{e.preventDefault();$('start').disabled=true;state.followNew=true;state.baseline=new Set(state.runs.map(r=>r.run_id));try{await post('/experiments/run',settings());$('request-status').textContent='Building the fabric. Routers and links usually need 3–4 minutes before movement begins.';await refreshRuns();}catch(error){state.followNew=false;$('request-status').textContent=error.message;$('start').disabled=false;}});
@@ -26,7 +28,7 @@ async function refreshRuns() {
         $('connection').textContent=body.stopping?'Stopping run':body.running?'● Lab running':'● Lab ready';$('connection').className='status-pill'+(body.running?' live':'');
         const select=$('run-select');select.replaceChildren();
         if(!body.runs.length)el('option','No experiments yet',select);
-        for(const run of body.runs){const s=run.experiment||{};const date=run.started_utc?new Date(run.started_utc*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}):'';const o=el('option',`${date} · ${s.robots??'?'} robots · ${s.pattern==='burst'?'burst':s.pattern||'legacy'} · ${run.run_id.slice(0,6)}`,select);o.value=run.run_id;}
+        for(const run of body.runs){const s=run.experiment||{};const date=run.started_utc?new Date(run.started_utc*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}):'';const o=el('option',`${date} · ${s.robots??'?'} robots · ${s.pattern==='burst'?'burst':s.pattern||'legacy'} · ${fabricLabel(s)} · ${run.run_id.slice(0,6)}`,select);o.value=run.run_id;}
         const fresh=body.runs.find(r=>!state.baseline.has(r.run_id));
         const current=body.runs.find(r=>!r.ended && r.started_utc>=(body.started_utc||Infinity)-1);
         const next=state.followNew&&fresh?fresh.run_id:!state.selected?(current||body.runs[0])?.run_id:null;
@@ -48,13 +50,14 @@ async function loadPerformance() {
 function stat(id,value){const target=$(id);target.replaceChildren();target.append(document.createTextNode(finite(value)?Math.round(value).toLocaleString():'—'));if(finite(value))el('em','ms',target);}
 function renderSummary(){const d=state.data,m=d.metric,s=d.settings,r=d.summary;
     stat('median',m.median_ms);stat('p95',m.p95_ms);$('coverage').textContent=`${m.measured} / ${m.expected}`;$('coverage-note').textContent=m.expected?`${m.unavailable} ${d.ended?'unavailable':'awaiting or unavailable'} timings`:'Awaiting robot moves';
-    $('run-description').textContent=`${s.robots??d.hosts.length} robots · ${s.leaves??d.observers.length} leaves · ${s.pattern==='burst'?'simultaneous bursts':'staggered moves'} · ${d.ended?'finished':d.phase}`;
+    $('run-description').textContent=`${s.robots??d.hosts.length} robots · ${s.leaves??d.observers.length} leaves · ${fabricLabel(s)} · ${s.pattern==='burst'?'simultaneous bursts':'staggered moves'} ·${d.ended?'finished':d.phase}`;
     $('export').hidden=false;$('export').href=`/experiments/${d.run_id}/performance`;
     $('requested-rate').textContent=`${fmt(s.active/s.interval)} moves/s`;$('actual-rate').textContent=r.completed_moves?`${fmt(r.actual_moves_per_second)} moves/s`:'Awaiting moves';$('completed').textContent=`${r.completed_moves??0} / ${(s.active||0)*(s.cycles||0)}`;
     $('delivery-note').textContent='Achieved rate includes move preparation and completion. It is separate from the route-delay chart.';
     const notices=[];if(m.unavailable&&d.ended)notices.push(`${m.unavailable} of ${m.expected} local-to-remote route timings are unavailable; the chart shows measured samples only.`);
     if(r.collection_gaps)notices.push(`${r.collection_gaps} collection gaps were recorded.`);
     if(r.generator_misses)notices.push(`${r.generator_misses} robot moves failed or were skipped.`);
+    if(r.moves_ip_learned_late)notices.push(`IP lost (FRR #14156): on ${r.moves_ip_learned_late} of ${r.announced_moves} moves (${fmt(100*r.moves_ip_learned_late/r.announced_moves)}%), the destination leaf advertised the robot's IP only after the ${fmt(s.deadline??2)} s deadline, a median ${fmt(r.ip_learned_late_median_ms/1000)} s after attaching.`);
     if(r.moves_without_mac_ip)notices.push(`${r.moves_without_mac_ip} moves have no MAC+IP advertisement from the destination leaf; local IP learning is unconfirmed.`);
     // Unreliable without a lag value means no routes arrived, not a slow collector.
     if(r.bmp_reliable===false)notices.push(r.bmp_pipeline_lag_p95_ms==null

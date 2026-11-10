@@ -353,6 +353,18 @@ class AssessmentTests(unittest.TestCase):
         self.advertise(3, observer='leaf2')
         self.event('experiment', 4, phase='ended')
         self.assertEqual(self.a.summary()['moves_without_mac_ip'], 0)
+        self.assertEqual(self.a.summary()['moves_ip_learned_late'], 0)
+
+    def test_destination_learning_after_deadline_is_ip_learned_late(self):
+        # FRR #14156: the IP is advertised, but only when the robot speaks again.
+        self.advertise(9.5, observer='leaf2')
+        self.assertIsNone(self.a.summary()['moves_ip_learned_late'])  # run still active
+        self.event('experiment', 10, phase='ended')
+        summary = self.a.summary()
+        self.assertEqual(summary['moves_without_mac_ip'], 0)
+        self.assertEqual(summary['moves_ip_learned_late'], 1)
+        self.assertEqual(summary['ip_learned_late_median_ms'], 8000)
+        self.assertTrue(any('#14156' in a['message'] for a in summary['alerts']))
 
     def route(self, elapsed, operation, observer, next_hop=None, host='robot2', rd='10.0.0.1:1'):
         self.event('rt2', elapsed, source='bmp', operation=operation, host=host, observer=observer,
@@ -539,9 +551,15 @@ class ExperimentTests(unittest.TestCase):
 
     def test_validate_numbers_and_limits(self):
         for bad in ({'interval':float('nan')}, {'robots':True}, {'robots':0},
-                    {'active':9}, {'profile':'debug'}, {'capture':'yes'}, {'unknown':3}):
+                    {'active':9}, {'profile':'debug'}, {'capture':'yes'}, {'unknown':3},
+                    {'arp_attempts':0}, {'arp_attempts':11}, {'arp_attempts':1.5}, {'evpn_debug':'yes'}):
             with self.assertRaises((ValueError, TypeError)):
                 Experiment.parse(bad)
+
+    def test_arp_attempts_and_debug_are_recorded_settings(self):
+        self.assertEqual(Experiment.parse({}).arp_attempts, 3)
+        e = Experiment.parse(dict(arp_attempts=1, evpn_debug=True, spines=6))
+        self.assertEqual((e.as_dict()['arp_attempts'], e.as_dict()['evpn_debug'], e.spines), (1, True, 6))
 
     def test_schedule_rate_and_seed(self):
         e = Experiment.parse(dict(robots=4, active=4, interval=8, cycles=2, pattern="staggered"))
@@ -588,6 +606,9 @@ class ExperimentTests(unittest.TestCase):
         config = router_config('leaf1', leaves, {'spine1':'10.0.0.101'}, bmp=True)
         self.assertIn('bmp monitor l2vpn evpn loc-rib', config)
         self.assertNotIn('debug', config)
+        debug = router_config('leaf1', leaves, {'spine1':'10.0.0.101'}, bmp=True, debug=True)
+        self.assertIn('debug zebra vxlan', debug)
+        self.assertNotIn('debug', router_config('spine1', leaves, {'spine1':'10.0.0.101'}, debug=True))
 
 
 if __name__ == '__main__':

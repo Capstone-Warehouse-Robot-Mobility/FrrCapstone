@@ -448,11 +448,15 @@ def setup_module(mod):
 
     for rname, router in tgen.routers().items():
         logger.info("Loading router %s", rname)
-        router.net.performance_logging = True
+        # Performance logging starts daemons at --log-level warnings, which
+        # hides the debug lines that EVPN debug runs exist to capture.
+        evpn_debug = bool(EXPERIMENT and EXPERIMENT.evpn_debug) or os.environ.get('CAPSTONE_EVPN_DEBUG') == '1'
+        router.net.performance_logging = not evpn_debug
         bmp = (EXPERIMENT.profile if EXPERIMENT else 'full') in BMP_PROFILES
         config_path = Path(tgen.logdir) / (rname + '-capstone.conf')
         config_path.write_text(router_config(rname, LEAVES, SPINES, bmp=bmp,
-                                             mirror=bmp and bmp_mirror_enabled()))
+                                             mirror=bmp and bmp_mirror_enabled(),
+                                             debug=evpn_debug))
         router.load_frr_config(str(config_path), daemons=[('zebra', os.environ.get('CAPSTONE_ZEBRA_OPTS', '')), ('bgpd', '-M bmp' if bmp else '')])
 
     _monitor = EvpnMonitor(tgen, LEAVES, _viz_post, VISUALIZER_URL, EXPERIMENT, SPINES)
@@ -996,9 +1000,9 @@ def _run_experiment(tgen, placement):
             io.move(host, old, new, observe)
             placement[host] = new
             observe(host, 'announcement_started')
-            # CAPSTONE_ARP_ATTEMPTS=1 models a host that sends one gratuitous ARP.
+            # arp_attempts=1 models a host that sends one gratuitous ARP.
             announce(hosts[host]['mac'], hosts[host]['ip'], MOBILE_GW,
-                     attempts=int(os.environ.get('CAPSTONE_ARP_ATTEMPTS', '3')),
+                     attempts=EXPERIMENT.arp_attempts,
                      sock=io.arp[host],
                      on_send=lambda stamp: observe(host, 'stimulus_sent', monotonic=stamp))
             observe(host, 'announcement_finished')

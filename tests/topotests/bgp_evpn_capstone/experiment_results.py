@@ -257,6 +257,16 @@ class Assessment:
                          and not (m['failed'] or m['skipped'] or m['gap'])
                          for m in self.moves.values())
                      if self.ended and self.collects_bmp else None)
+        # FRR #14156: the destination leaf advertised the IP, but only after the
+        # deadline, typically when the robot spoke again at its next move. The
+        # remote outcomes of such moves are 'late', which alone hides the cause.
+        deadline_ms = settings.get('deadline', 2) * 1000
+        late_learning = [(m['local_bmp'] - m['attached']) * 1000 for m in self.moves.values()
+                         if m['attached'] is not None and m['local_bmp'] is not None
+                         and not (m['failed'] or m['skipped'] or m['gap'])
+                         and (m['local_bmp'] - m['attached']) * 1000 > deadline_ms]
+        learned_late = len(late_learning) if self.ended and self.collects_bmp else None
+        learned_late_median = percentile(late_learning, .5) if learned_late else None
         unsequenced = (sum(m['local_bmp'] is not None and not m['local_sequence']
                            and not (m['failed'] or m['skipped'] or m['gap'])
                            for m in self.moves.values())
@@ -267,16 +277,23 @@ class Assessment:
         if bmp_reliable is False:
             # Late records get credited to the wrong move, so these counts would be false alarms.
             unlearned = unsequenced = unexplained = None
+            learned_late = learned_late_median = None
             alerts.insert(0, dict(level='unknown', message=f'The BMP collector fell behind (lag P95 {lag_p95/1000:.1f} s), so BMP timings and learning counts from this run are unreliable.'))
         elif self.ended and self.collects_bmp and moved and not self.bmp_routes_seen:
             # Counting zero problems from zero evidence would read as a clean run.
             bmp_reliable = False
             unlearned = unsequenced = unexplained = None
+            learned_late = learned_late_median = None
             alerts.insert(0, dict(level='problem', message='This run expected BMP routes but received none, so route results are missing.'))
         if unsequenced:
             alerts.append(dict(level='warning', message=f'{unsequenced} moves carried no EVPN mobility sequence, so they were not processed as MAC moves.'))
         if unlearned:
             alerts.append(dict(level='unknown', message=f'{unlearned} moves have no MAC+IP advertisement from the destination leaf; local IP learning is unconfirmed.'))
+        if learned_late:
+            alerts.append(dict(level='problem', message=(
+                f'{learned_late} of {len(moved)} moves: the destination leaf advertised the robot\'s IP only after '
+                f'the {settings.get("deadline", 2):g} s deadline (median {learned_late_median/1000:.1f} s after attaching). '
+                'This is the FRR #14156 symptom: the IP stays unreachable until the robot sends ARP again.')))
         if unexplained:
             alerts.insert(0, dict(level='problem', message=f'{unexplained} MAC+IP routes were withdrawn by the leaf hosting the robot without a move; check neighbor aging before interpreting this run.'))
         completed = sum(m['finished'] is not None for m in moved)
@@ -301,6 +318,8 @@ class Assessment:
                     actual_moves_per_second=achieved, requested_moves_per_second=requested,
                     completed_moves=completed, generator=self.generator,
                     moves_without_mac_ip=unlearned,
+                    moves_ip_learned_late=learned_late,
+                    ip_learned_late_median_ms=learned_late_median,
                     moves_without_mobility_sequence=unsequenced,
                     unexplained_withdrawals=unexplained,
                     bmp_pipeline_lag_p95_ms=lag_p95, bmp_reliable=bmp_reliable,

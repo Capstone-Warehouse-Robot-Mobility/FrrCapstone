@@ -43,6 +43,12 @@ class Experiment:
     profile: str = "full"
     capture: bool = True
     mobility: str = "prewired"
+    # ARP requests each robot sends after a move. 1 models a host that sends a
+    # single gratuitous ARP, which exposes FRR issue #14156 (IP not re-learned).
+    arp_attempts: int = 3
+    # zebra/bgpd EVPN debug logging on the leaves. Diagnostic runs only: it
+    # slows zebra and so changes the results it is meant to explain.
+    evpn_debug: bool = False
 
     @classmethod
     def parse(cls, value):
@@ -53,7 +59,8 @@ class Experiment:
             raise ValueError("Unknown settings: " + ', '.join(sorted(unknown)))
         result = cls(**value)
         for name, low, high in (("robots", 1, 4096), ("active", 1, result.robots),
-                                ("leaves", 2, 16), ("spines", 1, 8), ("cycles", 1, 1000), ("seed", 0, 2**31-1)):
+                                ("leaves", 2, 16), ("spines", 1, 8), ("cycles", 1, 1000), ("seed", 0, 2**31-1),
+                                ("arp_attempts", 1, 10)):
             v = getattr(result, name)
             if type(v) is not int or not low <= v <= high:
                 raise ValueError(f"{name} must be an integer between {low} and {high}")
@@ -70,8 +77,9 @@ class Experiment:
             raise ValueError("profile must be reference, bmp, fdb, bmp_fdb, state or full")
         if result.mobility not in ("prewired", "namespace"):
             raise ValueError("mobility must be prewired or namespace")
-        if type(result.capture) is not bool:
-            raise ValueError("capture must be a boolean")
+        for name in ("capture", "evpn_debug"):
+            if type(getattr(result, name)) is not bool:
+                raise ValueError(f"{name} must be a boolean")
         return result
 
     def as_dict(self):

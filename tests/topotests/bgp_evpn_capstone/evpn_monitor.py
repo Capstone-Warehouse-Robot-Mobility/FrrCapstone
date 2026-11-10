@@ -7,6 +7,7 @@ packet probes are used here. FRR queries are serialized and rate limited.
 
 from collections import deque
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -117,7 +118,15 @@ class EvpnMonitor:
         self.last_route_change = None
         binary = str(Path(next(iter(tgen.routers().values())).daemondir) / 'bgpd')
         build = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=5).stdout
-        self.meta = dict(run_id=self.run_id, hosts=self.hosts, observers=self.observers,
+        # The version string does not change when only zebra is rebuilt, so
+        # record each daemon binary's checksum to tell builds apart.
+        binaries = {}
+        for daemon in ('zebra', 'bgpd'):
+            try:
+                binaries[daemon] = hashlib.sha256((Path(binary).parent / daemon).read_bytes()).hexdigest()[:12]
+            except OSError:
+                binaries[daemon] = None
+        self.meta = dict(binaries=binaries,run_id=self.run_id, hosts=self.hosts, observers=self.observers,
                          started_monotonic=self.started, started_utc=self.started_utc,
                          schema_version=2, output=str(self.path), interval_seconds=5,
                          commands_per_second=2 if self.collect_state else 0,
