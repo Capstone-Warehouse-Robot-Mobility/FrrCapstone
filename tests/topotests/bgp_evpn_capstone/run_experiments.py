@@ -24,13 +24,15 @@ def main():
     parser.add_argument('--robots', type=int, nargs='+', default=[8])
     parser.add_argument('--intervals', type=float, nargs='+', default=[10])
     parser.add_argument('--leaves', type=int, default=4)
+    parser.add_argument('--spines', type=int, default=2)
     parser.add_argument('--active', type=int)
     parser.add_argument('--cycles', type=int, default=5)
     parser.add_argument('--recovery', type=float, default=30)
     parser.add_argument('--deadline', type=float, default=2)
     parser.add_argument('--repeats', type=int, default=1)
-    parser.add_argument('--profiles', nargs='+', choices=['reference','bmp','fdb','state','full'], default=['full'])
-    parser.add_argument('--pattern', choices=['staggered','burst'], default='staggered')
+    parser.add_argument('--profiles', nargs='+', choices=['reference','bmp','fdb','bmp_fdb','state','full'], default=['full'])
+    parser.add_argument('--pattern', choices=['staggered','burst'], default='burst')
+    parser.add_argument('--mobility', choices=['prewired', 'namespace'], default='prewired')
     parser.add_argument('--no-capture', action='store_true')
     parser.add_argument('--seed', type=int, default=1)
     args = parser.parse_args()
@@ -47,9 +49,9 @@ def main():
                 # Alternate profile order to reduce systematic order effects.
                 profiles = args.profiles if repeat % 2 == 0 else list(reversed(args.profiles))
                 for profile in profiles:
-                    plans.append(Experiment.parse(dict(robots=n, active=args.active or n, leaves=args.leaves,
+                    plans.append(Experiment.parse(dict(robots=n, active=args.active or n, leaves=args.leaves, spines=args.spines,
                         cycles=args.cycles, interval=interval, recovery=args.recovery, deadline=args.deadline,
-                        pattern=args.pattern, profile=profile, seed=args.seed+repeat, capture=not args.no_capture)))
+                        pattern=args.pattern, mobility=args.mobility, profile=profile, seed=args.seed+repeat, capture=not args.no_capture)))
     for i, plan in enumerate(plans, 1):
         print(f'Experiment {i}/{len(plans)}: {json.dumps(plan.as_dict())}', flush=True)
         env = dict(os.environ, CAPSTONE_EXPERIMENT=json.dumps(plan.as_dict()), ENABLE_LIVE_ROUTE_GRAPH='false', MOBILITY_HOLD_SECONDS='0')

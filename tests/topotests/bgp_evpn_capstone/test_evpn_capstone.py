@@ -48,6 +48,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import random
 import threading
 import time
 import urllib.error
@@ -69,8 +70,12 @@ from host_allocation import host_identity, initial_hosts
 from move_hosts import delete_host, in_parallel, move_hosts_to_random_leaf, select_hosts
 from move_hosts import _move_port
 from evpn_monitor import EvpnMonitor
-from experiment import Experiment, run_schedule
-from benchmark_topology import leaves_for, router_config
+from experiment import BMP_PROFILES, Experiment, bmp_mirror_enabled, run_schedule
+from mobility_io import MobilityIO
+from announce import announce
+from benchmark_topology import (isolation_errors, leaves_for, mobile_homes, neighbor_stale_seconds,
+                                park_port_disable_commands, park_port_up_commands, ports_not_enabled,
+                                router_config)
 from bgp_capture import Capture, analyze_captures
 
 EXPERIMENT = Experiment.parse(json.loads(os.environ['CAPSTONE_EXPERIMENT'])) if os.environ.get('CAPSTONE_EXPERIMENT') else None
@@ -80,10 +85,14 @@ pytestmark = [pytest.mark.bgpd, pytest.mark.evpn]
 # Shared anycast gateway MAC used by every SVI.
 ANYCAST_MAC = "00:00:5e:00:01:01"
 
-SPINES = {
-    "spine1": "10.0.0.101",
-    "spine2": "10.0.0.102",
-}
+# A run ends once no router's Loc-RIB has changed for this long after the last move.
+SETTLE_QUIET_SECONDS = 5.0
+# How long a leaf may stay in BMP initial sync before its capture is reconnected.
+BMP_SYNC_RETRY_SECONDS = 10.0
+
+# Spine count comes from the experiment; the default fabric has two spines.
+SPINES = {"spine{}".format(i): "10.0.0.{}".format(100 + i)
+          for i in range(1, (EXPERIMENT.spines if EXPERIMENT else 2) + 1)}
 
 # Per-leaf description. "hosts" maps host name -> (ip/prefix, mac).
 LEAVES = {
@@ -347,7 +356,19 @@ def build_topo(tgen):
     # Hosts hang off their leaf access ports.
     for leaf, spec in LEAVES.items():
         for host in spec["hosts"]:
-            _cable_host(tgen, leaf, host)
+            if EXPERIMENT and EXPERIMENT.mobility == 'prewired' and spec['l2vni'] == 1000:
+                # One isolated access bridge per robot, wired to every leaf; eth0 never changes.
+                ip = spec["hosts"][host][0]
+                tgen.add_host(host, ip, "via {}".format(spec["gw"]))
+                access = 'acc' + host.removeprefix('robot')
+                switch = tgen.add_switch(access)
+                tgen.add_link(tgen.gears[host], switch, 'eth0', access + '-h')
+                for target, target_spec in LEAVES.items():
+                    if target_spec['l2vni'] == 1000:
+                        tgen.add_link(switch, tgen.gears[target],
+                                      access + '-l' + target.removeprefix('leaf'), 'eth-' + host)
+            else:
+                _cable_host(tgen, leaf, host)
 
 
 def _setup_leaf_dataplane(tgen, leaf, spec):
@@ -389,11 +410,46 @@ ip link set vni{l2vni} up
         )
     )
 
-    for host in spec["hosts"]:
-        node.cmd_raises(
-            "ip link set eth-{host} master {l2br}; "
-            "ip link set eth-{host} up".format(host=host, l2br=l2br)
-        )
+    if EXPERIMENT:
+        node.cmd_raises(f'sysctl -w net.ipv4.neigh.{l2br}.gc_stale_time={neighbor_stale_seconds(EXPERIMENT)}')
+    if os.environ.get('CAPSTONE_NEIGH_SUPPRESS') == '1':
+        # ARP/ND suppression, as most EVPN deployments run it: the leaf answers
+        # ARP for remote hosts from its neighbor table instead of flooding.
+        node.cmd_raises(f'bridge link set dev vni{l2vni} neigh_suppress on')
+
+    homes = mobile_homes(LEAVES)
+    prewired = EXPERIMENT and EXPERIMENT.mobility == 'prewired' and spec['l2vni'] == 1000
+    access_hosts = homes if prewired else spec['hosts']
+    commands = []
+    # Moves toggle forwarding, keeping the link up (see MobilityIO.move).
+    parked = [f'eth-{host}' for host in access_hosts if prewired and homes[host] != leaf]
+    for host in access_hosts:
+        port = f'eth-{host}'
+        commands.append(f'ip link set dev {port} master {l2br}')
+        commands += park_port_up_commands(port) if port in parked else [f'ip link set dev {port} up']
+    if commands:
+        # A shell batch otherwise reports only its last command's status.
+        node.cmd_raises('\n'.join(['set -e'] + commands))
+    if parked:
+        until = time.monotonic() + 30
+        while True:
+            waiting = ports_not_enabled(json.loads(node.cmd_raises('bridge -d -j link show')), parked)
+            if not waiting:
+                break
+            if time.monotonic() >= until:
+                raise RuntimeError(f'{len(waiting)} access ports on {leaf} did not come up; first: {waiting[:3]}')
+            time.sleep(.05)
+        node.cmd_raises('\n'.join(['set -e'] + [c for port in parked for c in park_port_disable_commands(port)]))
+
+
+def _verify_access_isolation(tgen, homes):
+    "Fail closed unless each robot can forward through exactly its expected leaf."
+    errors = []
+    for leaf in _mobile_leaves():
+        links = json.loads(tgen.net[leaf].cmd_raises('bridge -d -j link show'))
+        errors += isolation_errors(links, homes, leaf)
+    if errors:
+        raise RuntimeError(f'{len(errors)} access ports break robot isolation; first: {errors[:3]}')
 
 
 def _plan_added_host(leaf):
@@ -422,10 +478,19 @@ def setup_module(mod):
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
 
+    if EXPERIMENT and EXPERIMENT.mobility == 'prewired':
+        # Disable every path before joining any leaf bridge, preventing overlap
+        # even during setup. Only original attachments are enabled below.
+        for leaf in _mobile_leaves():
+            commands = [f'ip link set dev eth-{host} down' for host in mobile_homes(LEAVES)]
+            tgen.net[leaf].cmd_raises('\n'.join(commands))
+
     # Program the VXLAN/bridge/SVI dataplane on every leaf before FRR starts.
     for leaf, spec in LEAVES.items():
         logger.info("Programming EVPN dataplane on %s", leaf)
         _setup_leaf_dataplane(tgen, leaf, spec)
+    if EXPERIMENT and EXPERIMENT.mobility == 'prewired':
+        _verify_access_isolation(tgen, mobile_homes(LEAVES))
 
     # Fix host MAC addresses to match the diagram.
     for spec in LEAVES.values():
@@ -438,10 +503,11 @@ def setup_module(mod):
     for rname, router in tgen.routers().items():
         logger.info("Loading router %s", rname)
         router.net.performance_logging = True
-        bmp = (EXPERIMENT.profile if EXPERIMENT else 'full') in ('bmp', 'full')
+        bmp = (EXPERIMENT.profile if EXPERIMENT else 'full') in BMP_PROFILES
         config_path = Path(tgen.logdir) / (rname + '-capstone.conf')
-        config_path.write_text(router_config(rname, LEAVES, SPINES, bmp=bmp))
-        router.load_frr_config(str(config_path), daemons=['zebra', ('bgpd', '-M bmp' if bmp else '')])
+        config_path.write_text(router_config(rname, LEAVES, SPINES, bmp=bmp,
+                                             mirror=bmp and bmp_mirror_enabled()))
+        router.load_frr_config(str(config_path), daemons=[('zebra', os.environ.get('CAPSTONE_ZEBRA_OPTS', '')), ('bgpd', '-M bmp' if bmp else '')])
 
     _monitor = EvpnMonitor(tgen, LEAVES, _viz_post, VISUALIZER_URL, EXPERIMENT, SPINES)
     mod.capture = None
@@ -587,7 +653,7 @@ def _prime_host_adjacencies(tgen):
             # learns the host adjacency and originates a Type-2 route.
             if EXPERIMENT:
                 ip, mac = spec['hosts'][host]
-                proc = tgen.net[host].popen([sys.executable, str(Path(CWD) / 'announce.py'), mac, ip.split('/')[0], gw])
+                proc = tgen.net[host].popen([sys.executable, str(Path(CWD) / 'announce.py'), mac, ip.split('/')[0], gw, '--until-reply'])
                 if proc.wait(timeout=5):
                     raise RuntimeError('Host announcement failed: ' + host)
             else:
@@ -1036,41 +1102,291 @@ def _run_experiment(tgen, placement):
     """Measure a scheduled workload without convergence or ping gating."""
     ring = _mobile_leaves()
     hosts = {h['host']: h for h in _monitor.hosts}
+    if EXPERIMENT.mobility == 'prewired':
+        _verify_access_isolation(tgen, placement)
     _monitor.record('experiment', phase='warmup', settings=EXPERIMENT.as_dict())
     if _monitor.collect_bmp:
         # Only the leaf VTEPs must be synced: they carry the robot routes.
         # Spines are transit and legitimately stay in BMP "syncing" state.
         required = set(_monitor.observers)
         until = time.monotonic() + 60
+        retry = time.monotonic() + BMP_SYNC_RETRY_SECONDS
         while time.monotonic() < until and not required <= _monitor.bmp_ready:
+            if time.monotonic() >= retry:
+                # A leaf whose BGP sessions were down when BMP connected never reports
+                # sync done on stock FRR; a fresh BMP session once they are up does.
+                for leaf in sorted(required - _monitor.bmp_ready):
+                    _monitor.restart_bmp_capture(leaf)
+                retry = time.monotonic() + BMP_SYNC_RETRY_SECONDS
             time.sleep(.2)
         if not required <= _monitor.bmp_ready:
             _monitor.record('health', source='bmp', status='gap', detail='BMP baseline not ready before workload')
-    _monitor.record('experiment', phase='started', settings=EXPERIMENT.as_dict())
+    # Open sockets outside the timed workload; only active robots need ARP sockets.
+    active = {host for _, host in EXPERIMENT.schedule(placement)}
+    io = MobilityIO(tgen, {h: hosts[h] for h in active}, ring, MOBILE_L2BR,
+                    mode=EXPERIMENT.mobility, placement=placement)
+    failures = []
+
+    last_move = {}
+    rng = random.Random(EXPERIMENT.seed)
 
     def move(host, move_id, scheduled):
         old = placement[host]
-        new = ring[(ring.index(old) + 1) % len(ring)]
-        observe = _monitor.move_callback({host: (old, new)}, move_id, scheduled)
+        if os.environ.get('CAPSTONE_RANDOM_MOVES') == '1':
+            # Any other leaf, so moves arrive in orders the ring never makes.
+            new = rng.choice([leaf for leaf in ring if leaf != old])
+        else:
+            new = ring[(ring.index(old) + 1) % len(ring)]
+        last_move[host] = time.monotonic()
+        record_move = _monitor.move_callback({host: (old, new)}, move_id, scheduled)
+        def observe(host, phase, error=None, monotonic=None):
+            if ((EXPERIMENT.mobility == 'namespace' and phase == 'detached')
+                    or phase == 'attached'):
+                # Track the endpoint after a successful transfer/activation.
+                placement[host] = new
+            record_move(host, phase, error, monotonic)
         observe(host, 'started')
         try:
-            _move_port(tgen, host, old, new, MOBILE_L2BR)
+            io.move(host, old, new, observe)
             placement[host] = new
-            observe(host, 'attached')
             observe(host, 'announcement_started')
-            proc = tgen.net[host].popen([sys.executable, str(Path(CWD) / 'announce.py'), hosts[host]['mac'], hosts[host]['ip'], MOBILE_GW])
-            if proc.wait(timeout=5):
-                raise RuntimeError('ARP announcement failed')
+            # CAPSTONE_ARP_ATTEMPTS=1 models a host that sends one gratuitous ARP.
+            announce(hosts[host]['mac'], hosts[host]['ip'], MOBILE_GW,
+                     attempts=int(os.environ.get('CAPSTONE_ARP_ATTEMPTS', '3')),
+                     sock=io.arp[host],
+                     on_send=lambda stamp: observe(host, 'stimulus_sent', monotonic=stamp))
             observe(host, 'announcement_finished')
         except Exception as error:
             observe(host, 'failed', str(error))
+            failures.append((move_id, host, str(error)))
             # Preserve the run and remaining evidence instead of stopping at the
             # first generator failure. These are not control-plane failures.
 
-    run_schedule(EXPERIMENT, placement, move, _monitor.record)
-    _monitor.record('experiment', phase='recovery', seconds=EXPERIMENT.recovery)
-    time.sleep(EXPERIMENT.recovery)
-    _monitor.record('experiment', phase='ended')
+    # CAPSTONE_CONSISTENCY=1: every 5 s, compare each leaf's zebra view of every
+    # robot with where the robot really is, and record each disagreement with the
+    # time since that robot last moved. A disagreement that outlives a move by
+    # seconds is a control-plane fault, not convergence.
+    checker_stop = threading.Event()
+
+    def consistency():
+        macs = {hosts[h]['mac']: h for h in placement}
+        vteps = {leaf: LEAVES[leaf]['lo'] for leaf in ring}
+        while not checker_stop.wait(5):
+            now, bad = time.monotonic(), []
+            for leaf in ring:
+                out = tgen.gears[leaf].vtysh_cmd('show evpn mac vni 1000 json', isjson=True) or {}
+                table = out.get('macs', out) if isinstance(out, dict) else {}
+                for mac, h in macs.items():
+                    entry = table.get(mac) if isinstance(table, dict) else None
+                    if entry is None:
+                        seen = None
+                    elif entry.get('type') == 'local':
+                        seen = leaf
+                    else:
+                        seen = next((l for l, ip in vteps.items() if ip == entry.get('remoteVtep')), entry.get('remoteVtep'))
+                    if seen != placement[h]:
+                        bad.append(dict(leaf=leaf, host=h, kind='mac', seen=seen, expected=placement[h],
+                                        since_move=round(now - last_move[h], 1) if h in last_move else None,
+                                        local_seq=entry.get('localSequence') if entry else None,
+                                        remote_seq=entry.get('remoteSequence') if entry else None))
+                ips = tgen.gears[leaf].vtysh_cmd('show evpn arp-cache vni 1000 json', isjson=True) or {}
+                for mac, h in macs.items():
+                    entry = ips.get(hosts[h]['ip']) if isinstance(ips, dict) else None
+                    if entry is None:
+                        seen = None
+                    elif entry.get('type') == 'local':
+                        seen = leaf
+                    else:
+                        seen = next((l for l, ip in vteps.items() if ip == entry.get('remoteVtep')), entry.get('remoteVtep'))
+                    if seen != placement[h]:
+                        bad.append(dict(leaf=leaf, host=h, kind='ip', seen=seen, expected=placement[h],
+                                        since_move=round(now - last_move[h], 1) if h in last_move else None))
+            _monitor.record('consistency', checked=2 * len(macs) * len(ring), count=len(bad), mismatches=bad[:300])
+
+    checker = None
+    if os.environ.get('CAPSTONE_CONSISTENCY') == '1':
+        checker = threading.Thread(target=consistency, daemon=True)
+        checker.start()
+    try:
+        _monitor.record('experiment', phase='started', settings=EXPERIMENT.as_dict(),
+                        generator=io.generator)
+        run_schedule(EXPERIMENT, placement, move, _monitor.record)
+    finally:
+        io.close()
+    if _monitor.collect_bmp:
+        # Run until every router's routes stop changing, however long that takes.
+        _monitor.record('experiment', phase='recovery', mode='until_settled', quiet_seconds=SETTLE_QUIET_SECONDS)
+        settled = _monitor.wait_until_settled(SETTLE_QUIET_SECONDS)
+        _monitor.record('experiment', phase='ended', settle_seconds=round(settled, 2))
+    else:
+        _monitor.record('experiment', phase='recovery', seconds=EXPERIMENT.recovery)
+        time.sleep(EXPERIMENT.recovery)
+        _monitor.record('experiment', phase='ended')
+    if checker:
+        # Keep checking after the routes settle: lasting faults show here.
+        time.sleep(float(os.environ.get('CAPSTONE_CONSISTENCY_TAIL', '20')))
+        checker_stop.set()
+        checker.join(30)
+    if failures:
+        raise RuntimeError(f'{len(failures)} generator moves failed; first failures: {failures[:3]}')
+
+
+def test_injected_churn():
+    """Mass host churn injected into the leaves' kernels (opt-in).
+
+    Set CAPSTONE_INJECT_HOSTS to the number of hosts; see injected_churn.py.
+    """
+    hosts = int(os.environ.get("CAPSTONE_INJECT_HOSTS", "0"))
+    if not hosts:
+        pytest.skip("Set CAPSTONE_INJECT_HOSTS to run the injected churn test")
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    from injected_churn import run_waves
+    leaves = _mobile_leaves()
+    if os.environ.get("CAPSTONE_BGP_MRAI"):
+        # Wait timer between UPDATE runs (whole seconds), set before any host is learned.
+        from injected_churn import set_advertisement_interval
+        set_advertisement_interval(tgen, int(os.environ["CAPSTONE_BGP_MRAI"]),
+                                   out_dir=_monitor.path if _monitor else tgen.logdir)
+    summary = run_waves(tgen, leaves, {leaf: LEAVES[leaf]["lo"] for leaf in leaves}, hosts,
+                        waves=int(os.environ.get("CAPSTONE_INJECT_WAVES", "4")),
+                        timeout=float(os.environ.get("CAPSTONE_INJECT_TIMEOUT", "240")),
+                        record=_monitor.record if _monitor else None,
+                        out_dir=_monitor.path if _monitor else tgen.logdir,
+                        settle=float(os.environ.get("CAPSTONE_INJECT_SETTLE", "15")),
+                        fraction=float(os.environ.get("CAPSTONE_INJECT_FRACTION", "1")),
+                        period=float(os.environ.get("CAPSTONE_INJECT_PERIOD", "0")),
+                        seed=int(os.environ.get("CAPSTONE_INJECT_SEED", "1")))
+    scenarios = [s for s in os.environ.get("CAPSTONE_INJECT_SCENARIOS", "").split(",") if s]
+    if scenarios:
+        import json as _json
+        from injected_churn import flap_test, peer_delete_test
+        out = {}
+        if "flap" in scenarios:
+            out["flap"] = flap_test(tgen, leaves, {leaf: LEAVES[leaf]["lo"] for leaf in leaves},
+                                    summary["placement"], workdir=Path(tgen.logdir) / "injected")
+        from injected_churn import session_reset_test
+        for name, spine in (("move", None), ("reset", "spine1")):
+            if name in scenarios:
+                out[name] = session_reset_test(tgen, leaves, {leaf: LEAVES[leaf]["lo"] for leaf in leaves},
+                                               summary["placement"], spine=spine, settle=90 if spine is None else 300,
+                                               workdir=Path(tgen.logdir) / "injected")
+        from injected_churn import bgpd_restart_test, duplicate_host_test
+        vteps = {leaf: LEAVES[leaf]["lo"] for leaf in leaves}
+        if "burst" in scenarios:
+            from injected_churn import burst_test
+            out["burst"] = burst_test(tgen, leaves, hosts, workdir=Path(tgen.logdir) / "injected",
+                                      sizes=[int(x) for x in os.environ.get("CAPSTONE_BURST_SIZES", "250,500,1000,2000,4000").split(",")],
+                                      repeats=int(os.environ.get("CAPSTONE_BURST_REPEATS", "10")))
+        if "dadcheck" in scenarios:
+            from injected_churn import dad_config_check
+            out["dadcheck"] = dad_config_check(tgen, leaves)
+        if "linkflap" in scenarios:
+            from injected_churn import link_flap_test
+            out["linkflap"] = link_flap_test(tgen, leaves, vteps, summary["placement"], workdir=Path(tgen.logdir) / "injected")
+        # Restart first: the duplicate test leaves hosts learned on two leaves.
+        if "restart" in scenarios:
+            out["restart"] = bgpd_restart_test(tgen, leaves, vteps, summary["placement"], workdir=Path(tgen.logdir) / "injected")
+        from injected_churn import fault_test, FAULTS
+        for name in scenarios:  # in the order given
+            base, _, talk = name.partition("+")
+            if base in FAULTS:
+                out[name] = fault_test(tgen, leaves, vteps, summary["placement"], base, workdir=Path(tgen.logdir) / "injected",
+                                       relearn=10.0 if talk == "talk" else None)
+        from injected_churn import bgp_fault_test, bgp_leak_test, enable_graceful_restart, BGP_FAULTS
+        bgp_out = _monitor.path if _monitor else tgen.logdir
+        for name in scenarios:  # bgpd scenarios, in the order given; "gr" turns graceful restart on for those after it
+            if name in ("bgpdebug", "bgpdebuglight"):
+                from injected_churn import enable_bgp_debug
+                out[name] = str(enable_bgp_debug(tgen, routers=list(tgen.routers()) if name == "bgpdebuglight" else ("spine1", "spine2"),
+                                                 light=name == "bgpdebuglight"))
+            elif name.startswith("timers:"):
+                from injected_churn import set_bgp_timers
+                k, h = name[7:].split("/")
+                out[name] = set_bgp_timers(tgen, int(k), int(h))
+            elif name == "gr":
+                out[name] = enable_graceful_restart(tgen, vteps)
+            elif name.startswith("bgp:") and name[4:] in BGP_FAULTS:
+                out[name + ("#%d" % len(out) if name in out else "")] = bgp_fault_test(
+                    tgen, leaves, vteps, summary["placement"], name[4:], workdir=Path(tgen.logdir) / "injected",
+                    out_dir=bgp_out, tag="%02d-%s" % (len(out), name[4:]))
+            elif name.startswith("churn:") and name[6:] in BGP_FAULTS:
+                from injected_churn import bgp_churn_fault_test
+                out[name + ("#%d" % len(out) if name in out else "")] = bgp_churn_fault_test(
+                    tgen, leaves, vteps, summary["placement"], name[6:], workdir=Path(tgen.logdir) / "injected", out_dir=bgp_out,
+                    tag="%02d-churn-%s" % (len(out), name[6:]), seed=len(out) + int(os.environ.get("CAPSTONE_INJECT_SEED", "1")),
+                    waves=int(os.environ.get("CAPSTONE_CHURN_WAVES", "40")), period=float(os.environ.get("CAPSTONE_CHURN_PERIOD", "0.5")),
+                    fraction=float(os.environ.get("CAPSTONE_CHURN_FRACTION", "0.1")))
+            elif name == "showstall":
+                from injected_churn import show_stall_test
+                out[name + ("#%d" % len(out) if name in out else "")] = show_stall_test(tgen)
+            elif name.startswith("stale"):
+                from injected_churn import stale_lag_test
+                bits = name.split(":")
+                period = float(bits[1]) if len(bits) > 1 else 5.0
+                stale_waves = int(bits[2]) if len(bits) > 2 else 4
+                late = float(bits[3]) if len(bits) > 3 and bits[3] != "0" else None  # stale:5:3:360 looks again 360 s after the last move
+                talk = float(bits[4][4:]) if len(bits) > 4 and bits[4].startswith("talk") else None  # stale:5:3:360:talk30
+                out[name + ("#%d" % len(out) if name in out else "")] = stale_lag_test(
+                    tgen, leaves, vteps, summary["placement"], period=period, waves=stale_waves,
+                    workdir=Path(tgen.logdir) / "injected", out_dir=Path(bgp_out), late=late, talk=talk)
+            elif name == "vrfsplit":
+                from injected_churn import vrf_split_test
+                out[name + ("#%d" % len(out) if name in out else "")] = vrf_split_test(
+                    tgen, leaves, vteps, summary["placement"], workdir=Path(tgen.logdir) / "injected", out_dir=bgp_out)
+            elif name == "bgpleak":
+                out[name] = bgp_leak_test(tgen, leaves, vteps, summary["placement"], workdir=Path(tgen.logdir) / "injected",
+                                          out_dir=bgp_out, cycles=int(os.environ.get("CAPSTONE_LEAK_CYCLES", "6")))
+            (Path(bgp_out) / "scenarios.json").write_text(_json.dumps(out, indent=1, default=str))
+        if "zrestart+talk" in scenarios:  # as zrestart, but hosts are learned again 10 s after the restart
+            out["zrestart+talk"] = bgpd_restart_test(tgen, leaves, vteps, summary["placement"], daemon="zebra", relearn=10.0,
+                                                     workdir=Path(tgen.logdir) / "injected")
+        if "races" in scenarios:
+            from injected_churn import pingpong_test, race_test
+            wd = Path(tgen.logdir) / "injected"
+            mine = [i for i, at in summary["placement"].items() if at == leaves[0]]
+            out["pingpong"] = [pingpong_test(tgen, leaves, vteps, summary["placement"], mine[k * 100:(k + 1) * 100], interval, workdir=wd)
+                               for k, interval in enumerate((2.0, 0.5, 0.2))]
+            fresh = hosts  # ids above the base hosts: never seen by any leaf
+            out["race"] = [race_test(tgen, leaves, vteps, summary["placement"], list(range(fresh + k * 50, fresh + (k + 1) * 50)), gap, workdir=wd)
+                           for k, gap in enumerate((0.0, 0.2, 1.0, 3.0))]
+        if "zrestart" in scenarios:  # zebra killed and restarted mid-move; bgpd keeps running
+            out["zrestart"] = bgpd_restart_test(tgen, leaves, vteps, summary["placement"], daemon="zebra",
+                                                workdir=Path(tgen.logdir) / "injected")
+        if "dup" in scenarios:
+            out["dup"] = duplicate_host_test(tgen, leaves, vteps, summary["placement"], workdir=Path(tgen.logdir) / "injected")
+        if "peerdel-modes" in scenarios:  # destructive: one mode per leaf
+            out["peerdel-modes"] = [peer_delete_test(tgen, leaf=leaf, mode=mode)
+                                    for leaf, mode in zip(leaves, os.environ.get("CAPSTONE_PEERDEL_MODES", "shutdown,clear,group,instance").split(","))]
+        if "peerdel" in scenarios:  # destructive: last
+            out["peerdel"] = peer_delete_test(tgen)
+        (Path(_monitor.path if _monitor else tgen.logdir) / "scenarios.json").write_text(_json.dumps(out, indent=1, default=str))
+    stuck = [w["wave"] for w in summary["waves"] if w["converge_seconds"] is None]
+    assert not stuck, "Waves did not converge: {}".format(stuck)
+
+
+def test_fdb_audit():
+    """Opt-in (CAPSTONE_FDB_AUDIT=1): after mobility, find robots whose home leaf
+    forwards locally but still keeps a remote VXLAN entry for them."""
+    if os.environ.get("CAPSTONE_FDB_AUDIT") != "1":
+        pytest.skip("Set CAPSTONE_FDB_AUDIT=1 to audit robot FDB entries")
+    tgen = get_topogen()
+    from injected_churn import _fdb
+    out = {}
+    for leaf in _mobile_leaves():
+        macs = {mac: host for spec in (LEAVES[l] for l in _mobile_leaves())
+                for host, (_, mac) in spec["hosts"].items()}
+        node = tgen.gears[leaf]
+        master, selfdst = _fdb(node, macs)
+        stale = sorted(macs[m] for m in macs if master.get(m) == "local" and m in selfdst)
+        sample = stale[0] if stale else None
+        out[leaf] = dict(local=sum(1 for m in macs if master.get(m) == "local"), stale_vxlan=len(stale), hosts=stale[:10])
+        if sample:
+            mac = next(m for m, h in macs.items() if h == sample)
+            out[leaf]["sample"] = dict(host=sample, fdb=node.cmd("bridge fdb show | grep -i {}".format(mac)).splitlines(),
+                                       zebra=node.cmd('vtysh -c "show evpn mac vni 1000 mac {}"'.format(mac)).strip()[:400])
+    (Path(_monitor.path if _monitor else tgen.logdir) / "fdb_audit.json").write_text(json.dumps(out, indent=1))
 
 
 if __name__ == "__main__":
