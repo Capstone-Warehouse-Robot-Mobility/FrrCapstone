@@ -222,7 +222,7 @@ explicit `A → B → A` preset require runner work. For control-plane performan
 runs, schedule moves from the declared plan independently of Controller pings,
 and record actual schedule delays. The existing displayed convergence timer
 includes host announcement work and polling; it is not a pure BGP measurement.
-See the [move helper](../../tests/topotests/bgp_evpn_capstone/move_hosts.py) and
+See the [move helper](../../tests/topotests/bgp_evpn_capstone/lab/move_hosts.py) and
 [test runner](../../tests/topotests/bgp_evpn_capstone/test_evpn_capstone.py).
 
 ## 9. Why this approach first

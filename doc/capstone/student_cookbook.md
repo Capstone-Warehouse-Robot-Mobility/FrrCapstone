@@ -504,7 +504,7 @@ Inside the container:
 python3 -m pip install --user flask flask-socketio requests
 tmux new -s server
 cd ~/frr/tests/topotests/bgp_evpn_capstone
-python3 visualizer_server.py
+python3 ui/visualizer_server.py
 ```
 
 Open on the host:
@@ -558,7 +558,7 @@ Start the visualizer server first:
 
 ```bash
 cd ~/frr
-python3 tests/topotests/bgp_evpn_capstone/visualizer_server.py
+python3 tests/topotests/bgp_evpn_capstone/ui/visualizer_server.py
 ```
 
 Run the test:
