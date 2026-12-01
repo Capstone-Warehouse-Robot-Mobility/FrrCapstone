@@ -4479,6 +4479,25 @@ DEFUN (no_bgp_bestpath_compare_router_id,
 	return CMD_SUCCESS;
 }
 
+/* "bgp bestpath evpn-newest" configuration. */
+DEFPY (bgp_bestpath_evpn_newest,
+       bgp_bestpath_evpn_newest_cmd,
+       "[no$no] bgp bestpath evpn-newest",
+       NO_STR
+       BGP_STR
+       "Change the default bestpath selection\n"
+       "Between EVPN host routes from two VTEPs, prefer the newest\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	if (no)
+		UNSET_FLAG(bgp->flags, BGP_FLAG_EVPN_NEWEST);
+	else
+		SET_FLAG(bgp->flags, BGP_FLAG_EVPN_NEWEST);
+	bgp_recalculate_all_bestpaths(bgp);
+
+	return CMD_SUCCESS;
+}
+
 /* "bgp bestpath as-path ignore" configuration.  */
 DEFUN (bgp_bestpath_aspath_ignore,
        bgp_bestpath_aspath_ignore_cmd,
@@ -22628,6 +22647,8 @@ int bgp_config_write(struct vty *vty)
 
 		if (CHECK_FLAG(bgp->flags, BGP_FLAG_COMPARE_ROUTER_ID))
 			vty_out(vty, " bgp bestpath compare-routerid\n");
+		if (CHECK_FLAG(bgp->flags, BGP_FLAG_EVPN_NEWEST))
+			vty_out(vty, " bgp bestpath evpn-newest\n");
 		if (CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_USE_IMPORTED_ATTRS))
 			vty_out(vty, " bgp bestpath use-imported-attributes\n");
 
@@ -23701,6 +23722,7 @@ void bgp_vty_init(void)
 
 	/* "bgp bestpath compare-routerid" commands */
 	install_element(BGP_NODE, &bgp_bestpath_compare_router_id_cmd);
+	install_element(BGP_NODE, &bgp_bestpath_evpn_newest_cmd);
 	install_element(BGP_NODE, &no_bgp_bestpath_compare_router_id_cmd);
 
 	/* "bgp bestpath as-path ignore" commands */

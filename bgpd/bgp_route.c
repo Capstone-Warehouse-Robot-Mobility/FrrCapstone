@@ -1243,6 +1243,30 @@ int bgp_path_info_cmp(struct bgp *bgp, struct bgp_path_info *new,
 		}
 	}
 
+	/* "bgp bestpath evpn-newest": host routes that two VTEPs advertise for one
+	 * MAC/IP have different RDs, so they meet only here, after import into a
+	 * VRF, where the MAC mobility rules above never ran. Pick one of them, never
+	 * both: the higher sequence number, else the one received last.
+	 */
+	if (safi != SAFI_EVPN && CHECK_FLAG(bgp->flags, BGP_FLAG_EVPN_NEWEST) &&
+	    IS_PATH_IMPORTED_FROM_EVPN_TABLE(new) && IS_PATH_IMPORTED_FROM_EVPN_TABLE(exist) &&
+	    !IPV4_ADDR_SAME(&newattr->nexthop, &existattr->nexthop)) {
+		new_mm_seq = mac_mobility_seqnum(newattr);
+		exist_mm_seq = mac_mobility_seqnum(existattr);
+		if (new_mm_seq != exist_mm_seq || new->uptime != exist->uptime) {
+			*reason = new_mm_seq != exist_mm_seq ? bgp_path_selection_evpn_seq
+							     : bgp_path_selection_evpn_newest;
+			if (debug)
+				zlog_debug("%s: %s %s %s, seq %u/%u, received %lld/%lld", pfx_buf, new_buf,
+					   new_mm_seq != exist_mm_seq ? "seq" : "newest", exist_buf,
+					   new_mm_seq, exist_mm_seq, (long long)new->uptime,
+					   (long long)exist->uptime);
+			if (new_mm_seq != exist_mm_seq)
+				return new_mm_seq > exist_mm_seq;
+			return new->uptime > exist->uptime;
+		}
+	}
+
 	/* 0. Admin distance check when one path is locally redistributed, and
 	 *    the other path is eligible for installation.
 	 */
@@ -12275,6 +12299,8 @@ const char *bgp_path_selection_reason2str(enum bgp_path_selection_reason reason)
 		return "EVPN sequence number";
 	case bgp_path_selection_evpn_lower_ip:
 		return "EVPN lower IP";
+	case bgp_path_selection_evpn_newest:
+		return "EVPN newest route";
 	case bgp_path_selection_evpn_local_path:
 		return "EVPN local ES path";
 	case bgp_path_selection_evpn_non_proxy:
