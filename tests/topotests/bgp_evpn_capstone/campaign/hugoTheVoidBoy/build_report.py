@@ -7,8 +7,8 @@ import sys
 from pathlib import Path
 
 O, D = Path(sys.argv[1]), Path(sys.argv[2])
-NAMES = {'mp2x2': 'multi-plane 2x2', 'mp4x1': 'multi-plane 4x1', 'mp2x1': 'multi-plane 2x1', 'anchor': 'anchor groups (r41)'}
-ORDER = ['multi-plane 2x2', 'multi-plane 4x1', 'multi-plane 2x1', 'anchor groups (r41)']
+NAMES = {'orig': 'original (1 plane, 2 spines)', 'mp2x2': 'multi-plane 2x2', 'mp4x1': 'multi-plane 4x1', 'mp2x1': 'multi-plane 2x1', 'anchor': 'anchor groups (r41)'}
+ORDER = ['original (1 plane, 2 spines)', 'multi-plane 2x2', 'multi-plane 4x1', 'multi-plane 2x1', 'anchor groups (r41)']
 
 summary = {r['run']: r for r in json.loads((O / 'summary.json').read_text())}
 seq = {}
@@ -30,7 +30,7 @@ for line in (O / 'all-results.txt').read_text().splitlines():
     rows.append(row)
 (D / 'mp_vs_anchor_measured.json').write_text(json.dumps(rows, indent=1) + '\n')
 
-lists = ['compare.list', 'compare-big.list', 'compare-32k.list', 'compare-2x1.list']
+lists = ['compare.list', 'compare-big.list', 'compare-32k.list', 'compare-2x1.list', 'compare-orig.list']
 body = []
 for name in lists:
     body += [l for l in (O / name).read_text().splitlines() if l.strip() and not l.startswith('#')]
@@ -66,8 +66,8 @@ L = []
 A = L.append
 A('# Multi-plane vs anchor groups: lab results (hugoTheVoidBoy, December 2026)')
 A('')
-A(f'Four designs on the same floor, robots and moves, at {", ".join(f"{h:,}" for h in sizes)} robots, 3 seeds each '
-  f'({len(rows)} runs). Every run passed and ended with every robot correct. Raw run directories are not in the repo.')
+A(f'Four designs on the same floor, robots and moves, at {", ".join(f"{h:,}" for h in sizes)} robots, 3 seeds each, '
+  f'plus the original design as a baseline (seed 1 only); {len(rows)} runs in all. Every run passed and ended with every robot correct. Raw run directories are not in the repo.')
 A('')
 A('## Machine')
 A('')
@@ -82,6 +82,7 @@ A('## Designs')
 A('')
 A('| Design | Switches | Notes |')
 A('|---|---|---|')
+A('| Original | 1 plane, 2 spines, 8 robot leaves, 1 controller leaf, plain EVPN (every leaf hears every move) | Baseline: one run (seed 1) per robot count |')
 A('| Multi-plane 2x2 | 2 planes x 2 spines (4 spines), 8 robot leaves (4 per plane), 1 controller leaf per plane | |')
 A('| Multi-plane 4x1 | 4 planes x 1 spine (4 spines), 8 robot leaves (2 per plane), 1 controller leaf per plane | One spine per plane: a spine failure takes its plane down |')
 A('| Multi-plane 2x1 | 2 planes x 1 spine (2 spines), 8 robot leaves (4 per plane), 1 controller leaf per plane | One spine per plane, as above |')
