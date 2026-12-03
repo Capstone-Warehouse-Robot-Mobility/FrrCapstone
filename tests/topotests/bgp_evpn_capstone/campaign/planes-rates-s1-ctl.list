@@ -1,0 +1,6 @@
+# label              planes spines leaves hosts rate  period waves seed
+# Controls for the stuck robots in r-p1s1-3125 and r-p2s2-6250: the same move schedule (same seed,
+# rate and plane layout) as two clean 2-spine-per-plane runs of planes-rates.list, with 1 spine per plane.
+# Run like planes-rates-s1.list, with the same OUT so planes_rate_summary.py lists them together.
+r-p2s2-3125          2      2      8      8000 3125  0.5      40    1
+r-p1s1-1560          1      1      8      8000 1560  0.5      40    1

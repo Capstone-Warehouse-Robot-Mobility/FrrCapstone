@@ -1,0 +1,19 @@
+# label              planes spines leaves hosts rate  period waves seed
+# One spine per plane: the rate sweep of planes-rates.list repeated with k = 1, same workload
+# (8,000 robots, 8 robot leaves, 40 half-second waves, BMP counting, DAD off, 3-minute final wait).
+# Run with:  PROFILE=bmp DAD_OFF=1 TIMEOUT=180 OUT=~/capstone-runs/planes-rates-s1 sh campaign/planes.sh campaign/planes-rates-s1.list
+# Summarise: python3 campaign/planes_rate_summary.py ~/capstone-runs/planes-rates-s1
+# Ceiling (target hardware) = 25,000 x planes / (4 x spines per plane) moves/s.
+#
+# 1 plane, 1 spine: ceiling 6,250, the same as 2 planes x 2 spines (r-p2s4-*), with 1 spine instead of 4.
+r-p1s1-3125          1      1      8      8000 3125  0.5      40    1
+r-p1s1-6250          1      1      8      8000 6250  0.5      40    1
+r-p1s1-9375          1      1      8      8000 9375  0.5      40    1
+# 2 planes, 1 spine each: ceiling 12,500, the same as 4 planes x 2 spines (r-p4s8-*), with 2 spines instead of 8.
+r-p2s2-6250          2      2      8      8000 6250  0.5      40    1
+r-p2s2-12500         2      2      8      8000 12500 0.5      40    1
+# 4 planes, 1 spine each: the same 4 spine switches as r-p1s4-* and r-p2s4-*, ceiling 25,000
+# (beyond the injector's ~7,500 moves/s, so these test the rates at which the 4-spine designs failed).
+r-p4s4-3125          4      4      8      8000 3125  0.5      40    1
+r-p4s4-6250          4      4      8      8000 6250  0.5      40    1
+r-p4s4-12500         4      4      8      8000 12500 0.5      40    1
