@@ -45,16 +45,36 @@ def spine_plane(name, spine_count, planes):
     return (int(name.removeprefix('spine')) - 1) // max(1, spine_count // planes)
 
 
-PLANE_SCENARIOS = ('plane-down',)
+PLANE_SCENARIOS = ('plane-down', 'plane-failover')
 
 
 def check_scenarios_for_planes(scenarios, planes):
-    """The injected-churn scenarios assume one plane, except plane-down, which needs several."""
+    """The injected-churn scenarios assume one plane, except the plane ones, which need several."""
     if planes > 1 and set(scenarios) - set(PLANE_SCENARIOS):
-        raise RuntimeError('With planes, the only injected scenario is plane-down; got: '
+        raise RuntimeError('With planes, the only injected scenarios are plane-down and plane-failover; got: '
                            + ', '.join(sorted(set(scenarios) - set(PLANE_SCENARIOS))))
-    if planes == 1 and 'plane-down' in scenarios:
-        raise RuntimeError('plane-down needs planes > 1')
+    for name in PLANE_SCENARIOS:
+        if planes == 1 and name in scenarios:
+            raise RuntimeError(name + ' needs planes > 1')
+
+
+# Shared backup spine (Experiment.backup_spine): one router cabled to every leaf of every plane.
+BACKUP = 'backup'
+BACKUP_LO = '10.0.0.200'
+
+
+def backup_peers(name, leaves, backup):
+    """The routers `name` peers with over the backup spine's links ([] without a backup)."""
+    if not backup:
+        return []
+    if name == BACKUP:
+        return list(leaves)
+    return [BACKUP] if name in leaves else []
+
+
+def plane_vnis(leaves):
+    """Every VNI whose route target carries a plane number: each leaf's L2VNI and the L3VNI."""
+    return sorted({spec['l2vni'] for spec in leaves.values()} | {500})
 
 
 def plane_peers(name, leaves, spines):
@@ -133,7 +153,44 @@ def isolation_errors(links, homes, leaf):
 MIRROR_BUFFER_BYTES = 64 * 1024 * 1024
 
 
-def router_config(name, leaves, spines, bmp=False, mirror=False):
+def backup_router_config(leaves):
+    """The shared backup spine. Underlay: peers with every leaf, but sends every route with its AS
+    prepended twice, so a leaf uses it only when its own plane's spines are gone. EVPN: activated,
+    but leaves send it nothing (EVPN-NONE, see router_config) until the controller switches a
+    plane's leaves to EVPN-LOCAL. It then sends each leaf only routes with that leaf's plane's
+    route targets, so even an active backup keeps the planes apart."""
+    planes = plane_count(leaves)
+    lines = ['frr defaults datacenter', f'hostname {BACKUP}', 'log timestamp precision 6',
+             'no log commands', 'interface lo', f' ip address {BACKUP_LO}/32', '!',
+             'router bgp 65000', f' bgp router-id {BACKUP_LO}', ' no bgp default ipv4-unicast']
+    for p in range(planes):
+        lines += [f' neighbor plane{p + 1} peer-group', f' neighbor plane{p + 1} remote-as external',
+                  f' neighbor plane{p + 1} capability extended-nexthop']
+    lines += [f' neighbor eth-{leaf} interface peer-group plane{spec.get("plane", 0) + 1}'
+              for leaf, spec in leaves.items()]
+    lines += [' address-family ipv4 unicast']
+    for p in range(planes):
+        lines += [f'  neighbor plane{p + 1} activate', f'  neighbor plane{p + 1} route-map UNDERLAY-STANDBY out']
+    lines += [' exit-address-family', ' address-family l2vpn evpn']
+    for p in range(planes):
+        lines += [f'  neighbor plane{p + 1} activate', f'  neighbor plane{p + 1} route-map PLANE{p + 1}-EVPN out']
+    lines += [' exit-address-family', '!', 'route-map UNDERLAY-STANDBY permit 10',
+              ' set as-path prepend 65000 65000', 'exit']
+    for p in range(planes):
+        lines += [f'bgp extcommunity-list standard PLANE{p + 1} permit rt {vni}:{p + 1}' for vni in plane_vnis(leaves)]
+        lines += [f'route-map PLANE{p + 1}-EVPN permit 10', f' match extcommunity PLANE{p + 1}', 'exit']
+    return '\n'.join(lines) + '\n'
+
+
+# A leaf's outbound EVPN policy toward the backup spine: nothing while its plane's spines are up,
+# its own routes (empty AS path) while the backup stands in. Routes it learned from other leaves
+# would only be dropped by the backup (its own AS is in their path), so they are never sent.
+STANDBY_OFF, STANDBY_ON = 'EVPN-NONE', 'EVPN-LOCAL'
+
+
+def router_config(name, leaves, spines, bmp=False, mirror=False, backup=False):
+    if name == BACKUP:
+        return backup_router_config(leaves)
     leaf = name in leaves
     lo = leaves[name]['lo'] if leaf else spines[name]
     asn = 65010 + int(name[4:]) if leaf else 65000
@@ -151,6 +208,10 @@ def router_config(name, leaves, spines, bmp=False, mirror=False):
               ' neighbor fabric peer-group', ' neighbor fabric remote-as external',
               ' neighbor fabric capability extended-nexthop']
     lines += [f' neighbor eth-{peer} interface peer-group fabric' for peer in plane_peers(name, leaves, spines)]
+    standby = leaf and backup
+    if standby:
+        lines += [' neighbor standby peer-group', ' neighbor standby remote-as external',
+                  ' neighbor standby capability extended-nexthop', f' neighbor eth-{BACKUP} interface peer-group standby']
     # One plane: the original route targets. Several planes: each plane gets its own, so a
     # route that ever leaked into another plane would still not be imported there.
     planes = plane_count(leaves)
@@ -163,8 +224,10 @@ def router_config(name, leaves, spines, bmp=False, mirror=False):
             # FRR's default is unbounded; a stalled collector would then grow bgpd's
             # memory. Past the limit FRR drops old copies and reports the loss.
             lines.append(f' bmp mirror buffer-limit {MIRROR_BUFFER_BYTES}')
-    lines += [' address-family ipv4 unicast', f'  network {lo}/32', '  neighbor fabric activate',
-              ' exit-address-family', ' address-family l2vpn evpn', '  neighbor fabric activate']
+    lines += [' address-family ipv4 unicast', f'  network {lo}/32', '  neighbor fabric activate']
+    lines += ['  neighbor standby activate'] if standby else []
+    lines += [' exit-address-family', ' address-family l2vpn evpn', '  neighbor fabric activate']
+    lines += ['  neighbor standby activate', f'  neighbor standby route-map {STANDBY_OFF} out'] if standby else []
     if leaf:
         vni = leaves[name]['l2vni']
         lines += ['  advertise-all-vni', f'  vni {vni}', f'   rd {lo}:{vni}',
@@ -186,6 +249,9 @@ def router_config(name, leaves, spines, bmp=False, mirror=False):
                   ' address-family ipv4 unicast', '  redistribute connected', ' exit-address-family',
                   ' address-family l2vpn evpn', f'  rd {lo}:500', f'  route-target import {tag(500)}',
                   f'  route-target export {tag(500)}', '  advertise ipv4 unicast', ' exit-address-family', '!']
+    if standby:
+        lines += ['bgp as-path access-list LOCAL seq 5 permit ^$', f'route-map {STANDBY_OFF} deny 10', 'exit',
+                  f'route-map {STANDBY_ON} permit 10', ' match as-path LOCAL', 'exit']
     return '\n'.join(lines) + '\n'
 
 

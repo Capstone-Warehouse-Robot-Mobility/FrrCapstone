@@ -1,0 +1,11 @@
+# label        planes spines leaves hosts backup fail_one gr down seed
+# The same 8,000 robots on 8 robot leaves; the last plane loses its spine(s) for 20 s.
+# No backup: one spine per plane, nothing stands in (the outage the backup is meant to remove).
+fo-none         2      2      8      8000  0      0        0  20   1
+# Shared backup spine, without and with graceful restart.
+fo-backup       2      2      8      8000  1      0        0  20   1
+fo-backup-gr    2      2      8      8000  1      0        1  20   1
+# Reference: two spines per plane, one fails (what the backup replaces).
+fo-k2           2      4      8      8000  0      1        0  20   1
+# Four planes share one backup.
+fo-p4-backup    4      4      8      8000  1      0        0  20   1

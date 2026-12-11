@@ -53,6 +53,10 @@ class Experiment:
     # EVPN fabrics (benchmark_topology.plane_of). Each robot belongs to one plane and only
     # moves between that plane's leaves; the controller has one leg per plane.
     planes: int = 1
+    # Multi-plane only: one extra spine ('backup') cabled to every leaf of every plane. Its
+    # underlay is always on but less preferred; its EVPN sessions carry nothing until the
+    # controller activates it for a plane whose own spines failed (plane-failover scenario).
+    backup_spine: bool = False
 
     @classmethod
     def parse(cls, value):
@@ -99,6 +103,10 @@ class Experiment:
                 raise ValueError("each plane needs at least 2 leaves for robots to move")
             if result.mobility != "prewired":
                 raise ValueError("planes need prewired mobility")
+        if type(result.backup_spine) is not bool:
+            raise ValueError("backup_spine must be a boolean")
+        if result.backup_spine and result.planes < 2:
+            raise ValueError("backup_spine needs planes > 1")
         return result
 
     def as_dict(self):

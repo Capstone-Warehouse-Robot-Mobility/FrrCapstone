@@ -834,6 +834,265 @@ def plane_down_test(tgen, planes, vteps, placement, victim, victim_spines, after
                 timeline=timeline)
 
 
+
+def _evpn_peers(node):
+    """Peer interface -> (state, routes received) for a router's EVPN sessions."""
+    out = node.vtysh_cmd('show bgp l2vpn evpn summary json', isjson=True) or {}
+    return {k: (v.get('state'), v.get('pfxRcd') or 0) for k, v in (out.get('peers') or {}).items()}
+
+
+def _set_standby(tgen, leaves, route_map):
+    """Point the standby (backup spine) peer-group of every leaf at an outbound EVPN route-map, all
+    leaves at once. FRR re-announces on an outbound policy change; the soft clear makes it now."""
+    import threading
+
+    def one(leaf):
+        tgen.gears[leaf].cmd(_vty('conf t', 'router bgp {}'.format(_asn(leaf)), 'address-family l2vpn evpn',
+                                  'neighbor standby route-map {} out'.format(route_map), 'end',
+                                  'clear bgp l2vpn evpn eth-backup soft out'))
+    threads = [threading.Thread(target=one, args=(leaf,)) for leaf in leaves]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+
+class StandbyController:
+    """What the controller does with the shared backup spine, as a thread.
+
+    Watches one leaf per plane. When that leaf has no Established EVPN session to any of its plane's
+    own spines, it switches every leaf of the plane to send its routes to the backup (STANDBY_ON).
+    Once every leaf of that plane has its own spines back and receives at least as many EVPN routes
+    from them as from the backup, it switches them back (make before break).
+    members: plane -> every leaf of the plane (controller leaves included)."""
+
+    def __init__(self, tgen, members, primaries, clock, poll=0.2, failback_timeout=60.0):
+        import threading
+        from benchmark_topology import STANDBY_OFF, STANDBY_ON
+        self.tgen, self.members, self.primaries, self.clock, self.poll = tgen, members, primaries, clock, poll
+        self.failback_timeout = failback_timeout
+        self.on, self.off = STANDBY_ON, STANDBY_OFF
+        self.events = []  # [t, plane, what]
+        self.active = {}  # plane -> time activated
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=30)
+        return self.events
+
+    def _primaries_up(self, leaf):
+        peers = _evpn_peers(self.tgen.gears[leaf])
+        return [peers.get('eth-' + s, (None, 0)) for s in self.primaries[leaf]], peers.get('eth-backup', (None, 0))
+
+    def _run(self):
+        while not self._stop.is_set():
+            for plane, leaves in self.members.items():
+                if plane not in self.active:
+                    own, _ = self._primaries_up(leaves[0])
+                    if not any(state == 'Established' for state, _ in own):
+                        self.events.append([self.clock(), plane, 'detected'])
+                        _set_standby(self.tgen, leaves, self.on)
+                        self.active[plane] = self.clock()
+                        self.events.append([self.active[plane], plane, 'activated'])
+                    continue
+                views = [self._primaries_up(leaf) for leaf in leaves]
+                up = all(own and all(state == 'Established' for state, _ in own) for own, _ in views)
+                caught_up = up and all(max(rcv for _, rcv in own) >= brcv for own, (_, brcv) in views)
+                if caught_up or (up and self.clock() - self.active[plane] > self.failback_timeout):
+                    if not caught_up:
+                        self.events.append([self.clock(), plane, 'failback-timeout'])
+                    _set_standby(self.tgen, leaves, self.off)
+                    del self.active[plane]
+                    self.events.append([self.clock(), plane, 'deactivated'])
+            self._stop.wait(self.poll)
+
+
+def _ping_start(node, src, dst, path):
+    """Ping dst from src every 50 ms in the background (-D: a wall-clock time on every reply)."""
+    return node.cmd('ping -D -n -i 0.05 -W 1 -I {} {} > {} 2>&1 & echo $!'.format(src, dst, path)).strip().split()[-1]
+
+
+def _ping_gaps(text, since_wall):
+    """Lost replies and the longest silence (seconds, and when it started relative to since_wall)."""
+    import re
+    replies = [(float(m.group(1)), int(m.group(2))) for m in
+               re.finditer(r'^\[(\d+\.\d+)\] \d+ bytes from .*icmp_seq=(\d+)', text, re.M)]
+    sent = re.search(r'(\d+) packets transmitted, (\d+) received', text)
+    times = [t for t, _ in replies]
+    gaps = [(b - a, a) for a, b in zip(times, times[1:])]
+    longest = max(gaps, default=(0.0, since_wall))
+    return dict(sent=int(sent.group(1)) if sent else None, received=len({q for _, q in replies}),
+                lost=(int(sent.group(1)) - len({q for _, q in replies})) if sent else None,
+                longest_gap_s=round(longest[0], 3), longest_gap_from_s=round(longest[1] - since_wall, 2))
+
+
+def _fdb_gaps(text, start_wall, end_wall, ignore=()):
+    """From `bridge -timestamp monitor fdb`: injected hosts whose remote (VXLAN) entry was deleted between
+    start_wall and end_wall, and how long each stayed missing. ignore: MACs that became local on this
+    leaf (a move here also deletes the remote entry, and that is not a loss)."""
+    import calendar
+    import re
+    stamp, deleted, gaps = None, {}, {}
+    for line in text.splitlines():
+        m = re.match(r'Timestamp: \w+ (\w+ +\d+ [\d:]+ \d+) +(\d+) usec', line)
+        if m:
+            stamp = calendar.timegm(time.strptime(m.group(1), '%b %d %H:%M:%S %Y')) + int(m.group(2)) / 1e6
+            continue
+        parts = line.split()
+        if stamp is None or 'dst' not in parts:
+            continue
+        gone = parts[0] == 'Deleted'
+        mac = parts[1] if gone else parts[0]
+        if not mac.startswith(MAC_PREFIX) or mac in ignore:
+            continue
+        if gone and start_wall <= stamp <= end_wall:
+            deleted.setdefault(mac, stamp)
+        elif not gone and mac in deleted and mac not in gaps:
+            gaps[mac] = stamp - deleted[mac]
+    missing = sorted(gaps.values())
+    return dict(deleted=len(deleted), back=len(gaps), never_back=len(deleted) - len(gaps),
+                first_delete_s=round(min(deleted.values()) - start_wall, 3) if deleted else None,
+                gap_median_s=round(missing[len(missing) // 2], 3) if missing else None,
+                gap_max_s=round(missing[-1], 3) if missing else None)
+
+
+def plane_failover_test(tgen, planes, members, vteps, placement, victim, fail_spines, primaries, backup=False,
+                        after=0.5, move_after=8.0, down=20.0, settle=300, workdir=None):
+    """Multi-plane only: a real spine failure (every link of `fail_spines` cut) in plane `victim`, with
+    or without the shared backup spine standing in, and moves before, during and after it.
+
+    1. wave A: every host moves one leaf within its plane; `after` s later the links are cut.
+    2. wave B, `move_after` s after the cut: every host moves again (the victim plane only learns
+       them if something carries its EVPN routes: the backup, or a second spine of its own).
+    3. `down` s after the cut the links come back. With a backup the controller fails back once the
+       spines have caught up; then wave C, and the test ends when every plane is correct.
+    A ping every 50 ms from the first victim leaf's VTEP to each other leaf of the plane measures the
+    underlay path VXLAN uses. planes: plane -> robot leaves in ring order; members: plane -> every
+    leaf of the plane; primaries: leaf -> its plane's own spines."""
+    leaves = [leaf for ring in planes.values() for leaf in ring]
+    routers = sorted(tgen.routers())
+    workdir = Path(workdir or tgen.logdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    for old in list(workdir.glob('ping-*.txt')) + list(workdir.glob('fdb-monitor-*.txt')):
+        old.unlink()  # an earlier run's logs, which the test copies into the run directory
+    t0 = time.monotonic()
+    clock = lambda: round(time.monotonic() - t0, 3)
+    # Graceful restart (if on) resets every session; start from a correct fabric.
+    while not all(g >= n for g, n in (_correct(tgen, ring, vteps, placement, len(placement)) for ring in planes.values())):
+        if clock() > 180:
+            break
+        time.sleep(1)
+    start_wait_s = clock()
+    t0 = time.monotonic()
+    cpu0 = {name: _cpu_seconds(tgen.gears[name], 'bgpd') for name in routers}
+    drops0 = {name: _bgp_counters(tgen.gears[name])[1] for name in routers}
+    src = members[victim][0] if members[victim][0] in vteps else planes[victim][0]
+    src_ip = vteps[src]
+    lo = lambda leaf: tgen.gears[leaf].cmd("ip -4 -o addr show dev lo | awk '{print $4}' | grep -v ^127 | cut -d/ -f1").split()[0]
+    pings = {}
+    wall0 = time.time()
+    for other in members[victim]:
+        if other != src:
+            path = workdir / 'ping-{}-{}.txt'.format(src, other)
+            pings[other] = (_ping_start(tgen.gears[src], src_ip, lo(other), path), path)
+    # Every remote MAC change on the first victim leaf, with its kernel time stamp.
+    fdb_log = workdir / 'fdb-monitor-{}.txt'.format(src)
+    fdb_pid = tgen.gears[src].cmd('TZ=UTC bridge -timestamp monitor fdb > {} 2>&1 & echo $!'.format(fdb_log)).strip().split()[-1]
+    ctl = StandbyController(tgen, members, primaries, clock) if backup else None
+    if ctl:
+        ctl.start()
+    waves, timeline = {}, []
+    fault_at = restored_at = None
+    backup_seen = {}  # leaf -> most EVPN routes received from the backup (healthy planes must stay at 0)
+
+    def wave(tag):
+        next_in_plane(placement, planes)
+        for leaf in leaves:
+            _learn(tgen.gears[leaf], [host(i) for i, at in placement.items() if at == leaf], workdir,
+                   'failover-{}-{}'.format(tag, leaf))
+        waves[tag] = clock()
+
+    def links(state):
+        for spine in fail_spines:
+            node = tgen.gears[spine]
+            for name in node.cmd("ls /sys/class/net | grep '^eth-leaf'").split():
+                node.cmd('ip link set {} {}'.format(name, state))
+
+    wave('A')
+    placed_a = dict(placement)  # where wave A put every host
+    while True:
+        now = clock()
+        if fault_at is None and now >= after:
+            links('down')
+            fault_at = clock()
+        if fault_at is not None and 'B' not in waves and now >= fault_at + move_after:
+            wave('B')
+        if fault_at is not None and restored_at is None and now >= fault_at + down:
+            links('up')
+            restored_at = clock()
+        sample = {p: _correct(tgen, ring, vteps, placement, len(placement)) for p, ring in planes.items()}
+        t = clock()
+        row = dict(t=t, **{str(p): list(gt) for p, gt in sample.items()})
+        if backup:
+            for p, ring in planes.items():
+                if p != victim:
+                    rcv = _evpn_peers(tgen.gears[ring[0]]).get('eth-backup', (None, 0))[1]
+                    backup_seen[ring[0]] = max(backup_seen.get(ring[0], 0), rcv)
+            row['standby'] = sorted(ctl.active)
+        timeline.append(row)
+        all_ok = all(g >= n for g, n in sample.values())
+        failed_back = not backup or (victim not in ctl.active and any(e[2] == 'deactivated' for e in ctl.events))
+        if restored_at is not None and 'C' not in waves and all_ok and failed_back:
+            wave('C')
+        elif 'C' in waves and t > waves['C'] and all_ok:
+            break
+        if now > settle:
+            break
+        time.sleep(.5)
+    events = ctl.stop() if ctl else []
+    ping = {}
+    for other, (pid, path) in pings.items():
+        tgen.gears[src].cmd('kill -INT {}'.format(pid))
+    tgen.gears[src].cmd('kill {}'.format(fdb_pid))
+    time.sleep(1)
+    # Remote entries lost because the spine failed: deleted between the cut and wave B (moves only
+    # replace entries; a delete in that window means the route was withdrawn).
+    local = {host(i)[0] for i, at in placed_a.items() if at == src}
+    fdb = _fdb_gaps(fdb_log.read_text(), wall0 + (fault_at or 0), wall0 + waves.get('B', clock()), local) if fault_at else None
+    for other, (pid, path) in pings.items():
+        ping[other] = _ping_gaps(path.read_text(), wall0 + (fault_at or 0))
+
+    def first_correct(p, since):
+        return next((round(row['t'] - since, 2) for row in timeline
+                     if row['t'] > since and row[str(p)][0] >= row[str(p)][1]), None)
+
+    per_plane = {}
+    for p, ring in planes.items():
+        # From the cut until wave B: what the failure itself cost (wave B's own moves would also dip).
+        outage = [row[str(p)] for row in timeline if fault_at is not None and fault_at <= row['t'] < waves.get('B', 1e9)]
+        per_plane[str(p)] = dict(
+            leaves=ring, victim=p == victim,
+            # Seconds from each wave until the plane was first fully correct (None: never).
+            converged_s={tag: first_correct(p, at) for tag, at in waves.items()},
+            lowest_correct_while_down=round(min((g / n for g, n in outage if n), default=1.0), 4),
+            correct_at_end=timeline[-1][str(p)][0] >= timeline[-1][str(p)][1],
+            leaf_bgpd_cpu_s={leaf: round((_cpu_seconds(tgen.gears[leaf], 'bgpd') or 0) - (cpu0[leaf] or 0), 2) for leaf in ring})
+    return dict(victim_plane=victim, failed_spines=list(fail_spines), backup=backup, moves_per_wave=len(placement),
+                start_wait_s=start_wait_s, fault_at_s=fault_at, restored_at_s=restored_at, waves=waves,
+                controller=events, planes=per_plane, all_correct=all(v['correct_at_end'] for v in per_plane.values()),
+                underlay_ping_from=src, underlay_ping=ping, remote_fdb_lost=fdb,
+                healthy_plane_routes_from_backup=backup_seen,
+                bgpd_cpu_s={name: round((_cpu_seconds(tgen.gears[name], 'bgpd') or 0) - (cpu0[name] or 0), 2)
+                            for name in routers if not name.startswith('leaf')},
+                session_drops={name: d for name, d in ((name, _bgp_counters(tgen.gears[name])[1] - drops0[name])
+                                                       for name in routers) if d},
+                timeline=timeline)
+
 def collections_counter(items):
     import collections
     return dict(collections.Counter(items))

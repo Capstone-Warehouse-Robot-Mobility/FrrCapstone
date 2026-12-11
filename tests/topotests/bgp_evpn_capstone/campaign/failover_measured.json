@@ -1,0 +1,347 @@
+[
+ {
+  "label": "fo2-none",
+  "run": "1479d3e21725",
+  "planes": 2,
+  "spines": 2,
+  "backup": false,
+  "fail_one": false,
+  "gr": false,
+  "hosts": 8000,
+  "down_s": 20.0,
+  "underlay_longest_gap_s": 24.26,
+  "underlay_lost": 1563,
+  "remote_fdb_lost": {
+   "deleted": 1284,
+   "back": 1284,
+   "never_back": 0,
+   "first_delete_s": 0.0,
+   "gap_median_s": 23.763,
+   "gap_max_s": 23.944
+  },
+  "victim_lowest_correct_while_down": 0.1667,
+  "victim_converged_s": {
+   "A": 25.07,
+   "B": 15.84,
+   "C": 1.06
+  },
+  "healthy_converged_s": [
+   {
+    "A": 0.84,
+    "B": 0.44,
+    "C": 1.06
+   }
+  ],
+  "controller_s": {},
+  "healthy_routes_from_backup": {},
+  "healthy_session_drops": {},
+  "spine_bgpd_cpu_s": {
+   "spine1": 0.53,
+   "spine2": 0.52
+  },
+  "all_correct": true
+ },
+ {
+  "label": "fo2-backup",
+  "run": "7b4c27f90c5e",
+  "planes": 2,
+  "spines": 2,
+  "backup": true,
+  "fail_one": false,
+  "gr": false,
+  "hosts": 8000,
+  "down_s": 20.0,
+  "underlay_longest_gap_s": 0.52,
+  "underlay_lost": 25,
+  "remote_fdb_lost": {
+   "deleted": 91,
+   "back": 91,
+   "never_back": 0,
+   "first_delete_s": 0.0,
+   "gap_median_s": 0.615,
+   "gap_max_s": 0.616
+  },
+  "victim_lowest_correct_while_down": 0.9848,
+  "victim_converged_s": {
+   "A": 2.53,
+   "B": 0.85,
+   "C": 1.05
+  },
+  "healthy_converged_s": [
+   {
+    "A": 1.49,
+    "B": 0.85,
+    "C": 1.05
+   }
+  ],
+  "controller_s": {
+   "detected": 0.13,
+   "activated": 0.28,
+   "deactivated": 4.21
+  },
+  "healthy_routes_from_backup": {
+   "leaf1": 0
+  },
+  "healthy_session_drops": {},
+  "spine_bgpd_cpu_s": {
+   "backup": 0.58,
+   "spine1": 0.54,
+   "spine2": 0.4
+  },
+  "all_correct": true
+ },
+ {
+  "label": "fo2-backup-gr",
+  "run": "243b0a1054c2",
+  "planes": 2,
+  "spines": 2,
+  "backup": true,
+  "fail_one": false,
+  "gr": true,
+  "hosts": 8000,
+  "down_s": 20.0,
+  "underlay_longest_gap_s": 0.54,
+  "underlay_lost": 25,
+  "remote_fdb_lost": {
+   "deleted": 10,
+   "back": 10,
+   "never_back": 0,
+   "first_delete_s": 0.068,
+   "gap_median_s": 0.654,
+   "gap_max_s": 0.655
+  },
+  "victim_lowest_correct_while_down": 0.6338,
+  "victim_converged_s": {
+   "A": 2.2,
+   "B": 0.75,
+   "C": 1.1
+  },
+  "healthy_converged_s": [
+   {
+    "A": 1.14,
+    "B": 0.75,
+    "C": 1.1
+   }
+  ],
+  "controller_s": {
+   "detected": 0.2,
+   "activated": 0.26,
+   "deactivated": 3.9
+  },
+  "healthy_routes_from_backup": {
+   "leaf1": 0
+  },
+  "healthy_session_drops": {},
+  "spine_bgpd_cpu_s": {
+   "backup": 0.7,
+   "spine1": 0.55,
+   "spine2": 0.42
+  },
+  "all_correct": true
+ },
+ {
+  "label": "fo2-k2",
+  "run": "809ae1c481f1",
+  "planes": 2,
+  "spines": 4,
+  "backup": false,
+  "fail_one": true,
+  "gr": false,
+  "hosts": 8000,
+  "down_s": 20.0,
+  "underlay_longest_gap_s": 0.12,
+  "underlay_lost": 132,
+  "remote_fdb_lost": {
+   "deleted": 0,
+   "back": 0,
+   "never_back": 0,
+   "first_delete_s": null,
+   "gap_median_s": null,
+   "gap_max_s": null
+  },
+  "victim_lowest_correct_while_down": 1.0,
+  "victim_converged_s": {
+   "A": 0.97,
+   "B": 0.91,
+   "C": 1.23
+  },
+  "healthy_converged_s": [
+   {
+    "A": 2.0,
+    "B": 1.93,
+    "C": 2.36
+   }
+  ],
+  "controller_s": {},
+  "healthy_routes_from_backup": {},
+  "healthy_session_drops": {},
+  "spine_bgpd_cpu_s": {
+   "spine1": 0.61,
+   "spine2": 0.59,
+   "spine3": 0.21,
+   "spine4": 0.64
+  },
+  "all_correct": true
+ },
+ {
+  "label": "fo2-p4-backup",
+  "run": "20a812d22a2f",
+  "planes": 4,
+  "spines": 4,
+  "backup": true,
+  "fail_one": false,
+  "gr": false,
+  "hosts": 8000,
+  "down_s": 20.0,
+  "underlay_longest_gap_s": 0.24,
+  "underlay_lost": 4,
+  "remote_fdb_lost": {
+   "deleted": 0,
+   "back": 0,
+   "never_back": 0,
+   "first_delete_s": null,
+   "gap_median_s": null,
+   "gap_max_s": null
+  },
+  "victim_lowest_correct_while_down": 0.5,
+  "victim_converged_s": {
+   "A": 1.22,
+   "B": 0.36,
+   "C": 0.79
+  },
+  "healthy_converged_s": [
+   {
+    "A": 0.39,
+    "B": 0.36,
+    "C": 0.79
+   },
+   {
+    "A": 0.39,
+    "B": 0.36,
+    "C": 0.79
+   },
+   {
+    "A": 0.39,
+    "B": 0.36,
+    "C": 0.79
+   }
+  ],
+  "controller_s": {
+   "detected": 0.25,
+   "activated": 0.27,
+   "deactivated": 4.18
+  },
+  "healthy_routes_from_backup": {
+   "leaf1": 0,
+   "leaf3": 0,
+   "leaf5": 0
+  },
+  "healthy_session_drops": {},
+  "spine_bgpd_cpu_s": {
+   "backup": 0.27,
+   "spine1": 0.18,
+   "spine2": 0.21,
+   "spine3": 0.2,
+   "spine4": 0.13
+  },
+  "all_correct": true
+ },
+ {
+  "label": "fo2-backup-s2",
+  "run": "2bc4de93df9a",
+  "planes": 2,
+  "spines": 2,
+  "backup": true,
+  "fail_one": false,
+  "gr": false,
+  "hosts": 8000,
+  "down_s": 20.0,
+  "underlay_longest_gap_s": 0.53,
+  "underlay_lost": 28,
+  "remote_fdb_lost": {
+   "deleted": 663,
+   "back": 663,
+   "never_back": 0,
+   "first_delete_s": 0.0,
+   "gap_median_s": 0.178,
+   "gap_max_s": 0.264
+  },
+  "victim_lowest_correct_while_down": 0.882,
+  "victim_converged_s": {
+   "A": 2.44,
+   "B": 0.8,
+   "C": 1.04
+  },
+  "healthy_converged_s": [
+   {
+    "A": 1.36,
+    "B": 1.91,
+    "C": 1.04
+   }
+  ],
+  "controller_s": {
+   "detected": 0.19,
+   "activated": 0.29,
+   "deactivated": 4.12
+  },
+  "healthy_routes_from_backup": {
+   "leaf1": 0
+  },
+  "healthy_session_drops": {},
+  "spine_bgpd_cpu_s": {
+   "backup": 0.42,
+   "spine1": 0.56,
+   "spine2": 0.38
+  },
+  "all_correct": true
+ },
+ {
+  "label": "fo2-backup-gr-s2",
+  "run": "17bb603c72e4",
+  "planes": 2,
+  "spines": 2,
+  "backup": true,
+  "fail_one": false,
+  "gr": true,
+  "hosts": 8000,
+  "down_s": 20.0,
+  "underlay_longest_gap_s": 0.451,
+  "underlay_lost": 24,
+  "remote_fdb_lost": {
+   "deleted": 219,
+   "back": 219,
+   "never_back": 0,
+   "first_delete_s": 0.0,
+   "gap_median_s": 0.192,
+   "gap_max_s": 0.195
+  },
+  "victim_lowest_correct_while_down": 0.9419,
+  "victim_converged_s": {
+   "A": 2.48,
+   "B": 0.74,
+   "C": 1.08
+  },
+  "healthy_converged_s": [
+   {
+    "A": 1.42,
+    "B": 1.84,
+    "C": 1.08
+   }
+  ],
+  "controller_s": {
+   "detected": 0.07,
+   "activated": 0.16,
+   "deactivated": 3.87
+  },
+  "healthy_routes_from_backup": {
+   "leaf1": 0
+  },
+  "healthy_session_drops": {},
+  "spine_bgpd_cpu_s": {
+   "backup": 0.72,
+   "spine1": 0.5,
+   "spine2": 0.39
+  },
+  "all_correct": true
+ }
+]

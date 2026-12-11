@@ -1,0 +1,10 @@
+# label        planes spines leaves hosts backup fail_one gr down seed
+# Repeat of failover.list with the remote-MAC loss measured correctly (hosts that moved onto the
+# watched leaf are no longer counted as lost), seeds 1 and 2.
+fo2-none        2      2      8      8000  0      0        0  20   1
+fo2-backup      2      2      8      8000  1      0        0  20   1
+fo2-backup-gr   2      2      8      8000  1      0        1  20   1
+fo2-k2          2      4      8      8000  0      1        0  20   1
+fo2-p4-backup   4      4      8      8000  1      0        0  20   1
+fo2-backup-s2   2      2      8      8000  1      0        0  20   2
+fo2-backup-gr-s2 2     2      8      8000  1      0        1  20   2

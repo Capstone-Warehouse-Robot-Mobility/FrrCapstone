@@ -68,7 +68,7 @@ from evpn_monitor import EvpnMonitor
 from experiment import BMP_PROFILES, Experiment, bmp_mirror_enabled, run_schedule
 from mobility_io import MobilityIO
 from announce import announce
-from benchmark_topology import (check_scenarios_for_planes, isolation_errors, leaves_for, mobile_homes,
+from benchmark_topology import (BACKUP, backup_peers, check_scenarios_for_planes, isolation_errors, leaves_for, mobile_homes,
                                 neighbor_stale_seconds, park_port_disable_commands, park_port_up_commands, plane_count,
                                 plane_peers, ports_not_enabled, router_config, spine_plane)
 from bgp_capture import Capture, analyze_captures
@@ -154,6 +154,8 @@ L3BR = "br500"
 TENANT_VRF = "VRF500"
 # Multi-plane EVPN (Experiment.planes): independent EVPN fabrics; 1 everywhere else.
 PLANES = plane_count(LEAVES)
+# Shared backup spine (Experiment.backup_spine): not in SPINES, so the per-plane code never sees it.
+BACKUP_SPINE = bool(EXPERIMENT and EXPERIMENT.backup_spine)
 
 VISUALIZER_URL = os.environ.get("VISUALIZER_URL", "http://127.0.0.1:5000")
 
@@ -222,6 +224,10 @@ def _viz_publish_topology():
     for spine in SPINES:
         _viz_post({"action": "ADD_NODE", "id": spine, "type": "spine",
                    "plane": spine_plane(spine, len(SPINES), PLANES)})
+    if BACKUP_SPINE:
+        _viz_post({"action": "ADD_NODE", "id": BACKUP, "type": "spine", "plane": 0})
+        for leaf in backup_peers(BACKUP, LEAVES, True):
+            _viz_post({"action": "ADD_LINK", "source": BACKUP, "target": leaf})
     for leaf, spec in LEAVES.items():
         _viz_post({"action": "ADD_NODE", "id": leaf, "type": "vtep", "plane": spec.get("plane", 0)})
         for host in spec["hosts"]:
@@ -308,6 +314,8 @@ def build_topo(tgen):
 
     for spine in SPINES:
         tgen.add_router(spine)
+    if BACKUP_SPINE:
+        tgen.add_router(BACKUP)
     for leaf in LEAVES:
         tgen.add_router(leaf)
 
@@ -322,6 +330,8 @@ def build_topo(tgen):
                 "eth-{}".format(leaf),
                 "eth-{}".format(spine),
             )
+    for leaf in backup_peers(BACKUP, LEAVES, BACKUP_SPINE):
+        tgen.add_link(tgen.gears[BACKUP], tgen.gears[leaf], "eth-{}".format(leaf), "eth-{}".format(BACKUP))
 
     # Hosts hang off their leaf access ports.
     for leaf, spec in LEAVES.items():
@@ -483,8 +493,8 @@ def setup_module(mod):
         router.net.performance_logging = True
         bmp = (EXPERIMENT.profile if EXPERIMENT else 'full') in BMP_PROFILES
         config_path = Path(tgen.logdir) / (rname + '-capstone.conf')
-        config_path.write_text(router_config(rname, LEAVES, SPINES, bmp=bmp,
-                                             mirror=bmp and bmp_mirror_enabled()))
+        config_path.write_text(router_config(rname, LEAVES, SPINES, bmp=bmp and rname != BACKUP,
+                                             mirror=bmp and bmp_mirror_enabled(), backup=BACKUP_SPINE))
         router.load_frr_config(str(config_path), daemons=[('zebra', os.environ.get('CAPSTONE_ZEBRA_OPTS', '')), ('bgpd', '-M bmp' if bmp else '')])
 
     _monitor = EvpnMonitor(tgen, LEAVES, _viz_post, VISUALIZER_URL, EXPERIMENT, SPINES)
@@ -561,7 +571,10 @@ def _expected_peers():
     "Return dict of router -> list of expected unnumbered peer interface names."
     expected = {}
     for name in list(SPINES) + list(LEAVES):
-        expected[name] = ["eth-{}".format(peer) for peer in plane_peers(name, LEAVES, SPINES)]
+        expected[name] = ["eth-{}".format(peer) for peer in plane_peers(name, LEAVES, SPINES)
+                          + backup_peers(name, LEAVES, BACKUP_SPINE)]
+    if BACKUP_SPINE:
+        expected[BACKUP] = ["eth-{}".format(peer) for peer in backup_peers(BACKUP, LEAVES, True)]
     return expected
 
 
@@ -1172,6 +1185,36 @@ def test_injected_churn():
                         plane_of={leaf: LEAVES[leaf].get("plane", 0) for leaf in leaves} if PLANES > 1 else None)
     scenarios = [s for s in os.environ.get("CAPSTONE_INJECT_SCENARIOS", "").split(",") if s]
     check_scenarios_for_planes(scenarios, PLANES)
+    if "plane-failover" in scenarios:
+        # Cut every link of the last plane's spines (CAPSTONE_FAIL_ONE=1: only its first spine),
+        # with the shared backup standing in if the experiment has one.
+        import json as _json
+        from injected_churn import enable_graceful_restart, plane_failover_test
+        victim = PLANES - 1
+        planes = {p: [leaf for leaf in leaves if LEAVES[leaf].get("plane", 0) == p] for p in range(PLANES)}
+        members = {p: [leaf for leaf, spec in LEAVES.items() if spec.get("plane", 0) == p] for p in range(PLANES)}
+        failed = [s for s in SPINES if spine_plane(s, len(SPINES), PLANES) == victim]
+        if os.environ.get("CAPSTONE_FAIL_ONE") == "1":
+            failed = failed[:1]
+        gr = None
+        if os.environ.get("CAPSTONE_PLANE_GR") == "1":
+            gr = enable_graceful_restart(tgen, {leaf: LEAVES[leaf]["lo"] for leaf in leaves})
+        result = plane_failover_test(
+            tgen, planes, members, {leaf: LEAVES[leaf]["lo"] for leaf in leaves}, summary["placement"], victim, failed,
+            {leaf: plane_peers(leaf, LEAVES, SPINES) for leaf in LEAVES}, backup=BACKUP_SPINE,
+            after=float(os.environ.get("CAPSTONE_PLANE_DOWN_AFTER", "0.5")),
+            move_after=float(os.environ.get("CAPSTONE_FAILOVER_MOVE_AFTER", "8")),
+            down=float(os.environ.get("CAPSTONE_PLANE_DOWN_SECONDS", "20")),
+            workdir=Path(tgen.logdir) / "injected")
+        result["graceful_restart"] = gr is not None
+        import shutil
+        for raw in list((Path(tgen.logdir) / "injected").glob("ping-*.txt")) + list((Path(tgen.logdir) / "injected").glob("fdb-monitor-*.txt")):
+            shutil.copy(raw, Path(_monitor.path if _monitor else tgen.logdir) / raw.name)
+        (Path(_monitor.path if _monitor else tgen.logdir) / "scenarios.json").write_text(
+            _json.dumps({"plane-failover": result}, indent=1, default=str))
+        assert result["all_correct"], "plane-failover: not every plane correct at the end: {}".format(
+            {p: v["correct_at_end"] for p, v in result["planes"].items()})
+        scenarios = []
     if "plane-down" in scenarios:
         # Stop every spine of the last plane mid-move; the other planes should not notice.
         import json as _json
